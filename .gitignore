@@ -1,0 +1,13 @@
+# secrets: never commit
+config.json
+config.backup-*.json
+kalshi.pem
+*.pem
+.env
+# runtime data, logs, backups
+data/
+backup-*/
+*.zip
+*.log
+node_modules/
+.DS_Store

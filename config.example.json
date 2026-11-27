@@ -1,0 +1,22 @@
+{
+  "oddsApiKey": "YOUR_ODDS_API_KEY",
+  "oddsRefreshMin": 60,
+  "ntfyTopic": "YOUR_NTFY_TOPIC",
+  "tradingEnabled": true,
+  "maxOrderUsd": 1,
+  "totalBudgetUsd": 50,
+  "dailyCapUsd": 20,
+  "minScore": 85,
+  "pmKeyId": "YOUR_POLYMARKET_KEY_ID",
+  "pmSecret": "YOUR_POLYMARKET_SECRET",
+  "liveEnabled": true,
+  "liveMinScore": 90,
+  "exitsEnabled": true,
+  "exitsAmosMode": "auto",
+  "maxExitsPerDay": 20,
+  "minPrice": 0.2,
+  "maxPrice": 0.8,
+  "noBuysEnabled": false,
+  "requireBookAgree": true,
+  "viewerMode": true
+}

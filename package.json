@@ -1,0 +1,1 @@
+{ "name": "nfl-live-board", "version": "1.0.0", "private": true, "description": "Live NFL player stats + Polymarket US odds", "scripts": { "start": "node server.js", "demo": "node server.js --demo" }, "engines": { "node": ">=18" } }

@@ -1,0 +1,341 @@
+'use strict';
+// arb-bot.js — Bot #3: Kalshi ↔ Polymarket US arbitrage scanner.
+// Runs as its own process (server.js forks it), with its own state, log and alerts.
+// SCAN + ALERT ONLY: this file never places an order on either exchange.
+const fs = require('fs');
+const path = require('path');
+const DIR = __dirname, DATA = path.join(DIR, 'data');
+fs.mkdirSync(DATA, { recursive: true });
+const STATE = path.join(DATA, 'arb-state.json'), LOG = path.join(DATA, 'arb-log.json');
+const K = 'https://api.elections.kalshi.com/trade-api/v2', G = 'https://gateway.polymarket.us';
+const cfg = () => { try { return JSON.parse(fs.readFileSync(path.join(DIR, 'config.json'), 'utf8')); } catch { return {}; } };
+const arbCfg = () => ({ enabled: true, minLockCents: 2, gapCents: 5, cycleSec: 90, daysAhead: 1, propsWithinHours: 30, futures: true, futuresMin: 15, minAnnualPct: 25, ...(cfg().arb || {}) });
+const FUT = require('./arb-futures');
+const EXEC = require('./arb-exec');
+const LIVE = require('./arb-live');
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+if (process.send) process.on('disconnect', () => process.exit(0)); // die with the board
+
+// ---------- polite fetch (Kalshi ~8/s, Polymarket ~12/s) ----------
+const last = { k: 0, p: 0 };
+async function get(which, p, tries = 3) {
+  const gap = which === 'k' ? 320 : 200, wait = last[which] + gap - Date.now();
+  if (wait > 0) await sleep(wait);
+  last[which] = Date.now();
+  const r = await fetch((which === 'k' ? K : G) + p, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(15000) });
+  if (r.status === 404) return null;
+  if (r.status === 429 && tries > 1) { await sleep(2500); return get(which, p, tries - 1); }
+  if (!r.ok) throw new Error(`${which === 'k' ? 'Kalshi' : 'Polymarket'} ${r.status} ${p.split('?')[0]}`);
+  return r.json();
+}
+
+// ---------- league map: Kalshi game series -> Polymarket league slug (+ prop series by PM market type) ----------
+const NBA_PROPS = { basketball_player_points: 'KXNBAPTS', basketball_player_rebounds: 'KXNBAREB', basketball_player_assists: 'KXNBAAST', basketball_player_threes: 'KXNBA3PT',
+  basketball_player_points_rebounds_assists: 'KXNBAPRA', basketball_player_steals: 'KXNBASTL', basketball_player_blocks: 'KXNBABLK' };
+const NFL_PROPS = { football_player_passing_yards: 'KXNFLPASSYDS', football_player_rushing_yards: 'KXNFLRSHYDS', football_player_receiving_yards: 'KXNFLRECYDS',
+  football_player_receptions: 'KXNFLREC', football_player_touchdowns: 'KXNFLANYTD', football_player_passing_touchdowns: 'KXNFLPASSTDS', football_player_passing_completions: 'KXNFLPASSCOMP',
+  football_player_passing_attempts: 'KXNFLPASSATT', football_player_rushing_attempts: 'KXNFLRSHATT', football_player_interceptions_thrown: 'KXNFLPASSINT' };
+const SOCCER = new Set(['EPL', 'Champions Lg', 'Europa Lg', 'MLS', 'La Liga', 'Bundesliga', 'Serie A', 'Ligue 1']);
+const LEAGUES = {
+  KXNBAGAME: { lg: 'nba', name: 'NBA', props: NBA_PROPS }, KXNFLGAME: { lg: 'nfl', name: 'NFL', props: NFL_PROPS, note: 'NFL ties are possible: check how each side settles a tie.' },
+  KXNHLGAME: { lg: 'nhl', name: 'NHL', note: 'Check both count overtime and shootout.' }, KXMLBGAME: { lg: 'mlb', name: 'MLB' }, KXWNBAGAME: { lg: 'wnba', name: 'WNBA' },
+  KXNCAAFGAME: { lg: 'cfb', name: 'College FB' }, KXNCAAMBGAME: { lg: 'cbb', name: 'College BB' }, KXNCAAWBGAME: { lg: 'wcbb', name: "Women's CBB" },
+  KXEPLGAME: { lg: 'epl', name: 'EPL' }, KXUCLGAME: { lg: 'ucl', name: 'Champions Lg' }, KXUELGAME: { lg: 'uel', name: 'Europa Lg' }, KXMLSGAME: { lg: 'mls', name: 'MLS' },
+  KXLALIGAGAME: { lg: 'lal', name: 'La Liga' }, KXBUNDESLIGAGAME: { lg: 'bun', name: 'Bundesliga' }, KXSERIEAGAME: { lg: 'sea', name: 'Serie A' }, KXLIGUE1GAME: { lg: 'lg1', name: 'Ligue 1' },
+};
+
+// ---------- helpers ----------
+const MON = { JAN: '01', FEB: '02', MAR: '03', APR: '04', MAY: '05', JUN: '06', JUL: '07', AUG: '08', SEP: '09', OCT: '10', NOV: '11', DEC: '12' };
+const num = v => { const n = parseFloat(v && typeof v === 'object' ? v.value : v); return Number.isFinite(n) ? n : null; };
+const norm = s => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/\b(jr|sr|ii|iii|iv)\b\.?/g, '').replace(/[^a-z]/g, '');
+const lk = l => { const n = +l; return Number.isInteger(n) ? n - 0.5 : +n.toFixed(1); }; // "25+" and 24.5 both mean 25 or more
+const kFee = p => 0.07 * p * (1 - p);              // Kalshi taker, per contract (rounded up per order; small orders pay a bit more)
+const pmFee = (p, c = 0.07) => c * p * (1 - p);   // Polymarket US taker: 0.07 measured on real sports fills (API feeCoefficient says 0.11)
+function parseSuffix(eventTicker) {
+  const suf = eventTicker.split('-').slice(1).join('-');
+  const m = suf.match(/^(\d\d)([A-Z]{3})(\d\d)(?:\d{4})?([A-Z]+)$/);
+  if (!m || !MON[m[2]]) return null;
+  return { suf, date: `20${m[1]}-${MON[m[2]]}-${m[3]}`, codes: m[4] };
+}
+const shiftDate = (d, n) => new Date(Date.parse(d + 'T12:00:00Z') + n * 864e5).toISOString().slice(0, 10);
+
+// ---------- find the Polymarket event for a Kalshi game ----------
+const pmSlugCache = new Map(); // kalshi event -> { slug|null, t }
+async function findPmEvent(kev, L, info) {
+  const c = pmSlugCache.get(kev.event_ticker);
+  if (c && (c.slug || Date.now() - c.t < 6 * 3600e3)) return c.slug;
+  let slug = null;
+  // Kalshi and Polymarket use different codes for some teams; try the known aliases and a 2-letter trim
+  const ALIAS = { nba: { NYK: 'ny', PHX: 'pho', GSW: 'gs', SAS: 'sa', NOP: 'no', BKN: 'bkn' }, nhl: { VGK: 'veg', WSH: 'was', NSH: 'nas', MTL: 'mon', TBL: 'tb', LAK: 'la', NJD: 'nj', SJS: 'sj' } }[L.lg] || {};
+  const variants = c => [...new Set([c.toLowerCase(), ALIAS[c], c.length === 3 ? c.slice(0, 2).toLowerCase() : null].filter(Boolean))];
+  const splits = []; for (let i = 2; i <= info.codes.length - 2; i++) splits.push(i);
+  splits.sort((x, y) => Math.abs(x - info.codes.length / 2) - Math.abs(y - info.codes.length / 2)); // even split first
+  const cands = [];
+  for (const i of splits.slice(0, 3)) for (const x of variants(info.codes.slice(0, i))) for (const y of variants(info.codes.slice(i))) cands.push(`${L.lg}-${x}-${y}-${info.date}`);
+  for (const s of [...new Set(cands)].slice(0, 12)) {
+    if (await get('p', '/v1/events/slug/' + s).catch(() => null)) { slug = s; break; }
+  }
+  if (!slug) { // fallback: search by team names, same league, date within a day
+    const q = String(kev.title || '').replace(/\(.*?\)|[^A-Za-z ]/g, ' ').replace(/\bvs\b|\bat\b/gi, ' ').replace(/\s+/g, ' ').trim();
+    const r = await get('p', `/v1/search?query=${encodeURIComponent(q)}&limit=20`).catch(() => null);
+    const days = [info.date, shiftDate(info.date, -1), shiftDate(info.date, 1)];
+    const hit = (r?.events || []).find(e => String(e.slug).startsWith(L.lg + '-') && days.some(d => String(e.slug).endsWith(d)) && !e.closed);
+    slug = hit ? hit.slug : null;
+  }
+  pmSlugCache.set(kev.event_ticker, { slug, t: Date.now() });
+  return slug;
+}
+
+// ---------- build comparable YES/NO propositions on each side ----------
+function kQuote(m) {
+  return { yesAsk: num(m.yes_ask_dollars), yesBid: num(m.yes_bid_dollars), noAsk: num(m.no_ask_dollars), noBid: num(m.no_bid_dollars),
+    ticker: m.ticker, rules: m.rules_primary || '', title: m.title || m.yes_sub_title || '' };
+}
+function pmQuote(m, invert) { // Polymarket quotes are in YES (long side) terms
+  const bb = num(m.bestBidQuote), ba = num(m.bestAskQuote), c = 0.07; // game markets are sports: 0.07 is what Polymarket actually charged on Amos's fills (its feeCoefficient field says 0.11)
+  const q = { yesAsk: ba, yesBid: bb, noAsk: bb == null ? null : +(1 - bb).toFixed(4), noBid: ba == null ? null : +(1 - ba).toFixed(4), slug: m.slug, fee: c,
+    rules: String(m.description || m.question || '').replace(/\s+/g, ' '), title: m.question || m.title || '', invert: !!invert };
+  if (!invert) return q;
+  return { ...q, yesAsk: q.noAsk, yesBid: q.noBid, noAsk: q.yesAsk, noBid: q.yesBid };
+}
+function compare(key, label, k, p, meta) {
+  if (k.yesAsk == null || k.noAsk == null || p.yesAsk == null || p.noAsk == null) return null;
+  const legs = [
+    { yesOn: 'Kalshi', noOn: 'Polymarket', yes: k.yesAsk, no: p.noAsk, fees: kFee(k.yesAsk) + pmFee(p.noAsk, p.fee) },
+    { yesOn: 'Polymarket', noOn: 'Kalshi', yes: p.yesAsk, no: k.noAsk, fees: pmFee(p.yesAsk, p.fee) + kFee(k.noAsk) },
+  ].map(l => ({ ...l, cost: +(l.yes + l.no).toFixed(4), profit: +(1 - l.yes - l.no - l.fees).toFixed(4) }));
+  const best = legs.sort((a, b) => b.profit - a.profit)[0];
+  const kMid = k.yesBid != null ? (k.yesAsk + k.yesBid) / 2 : null, pMid = p.yesBid != null ? (p.yesAsk + p.yesBid) / 2 : null;
+  // Safety net: the same question can't trade 25¢+ apart on two big exchanges. That's a bad match, never a lock.
+  const kRef = kMid ?? (k.yesAsk + (1 - k.noAsk)) / 2, pRef = pMid ?? (p.yesAsk + (1 - p.noAsk)) / 2;
+  if (Math.abs(kRef - pRef) > 0.25) return null;
+  // "yes" names the outcome the YES leg pays on, for plain-English alerts
+  return { key, label, ...meta, best, k: { ticker: k.ticker, yesAsk: k.yesAsk, noAsk: k.noAsk, mid: kMid }, pm: { slug: p.slug, yesAsk: p.yesAsk, noAsk: p.noAsk, mid: pMid, invert: !!p.invert, fee: p.fee ?? 0.095 },
+    gap: kMid != null && pMid != null ? +(kMid - pMid).toFixed(4) : null, kRules: k.rules.slice(0, 240), pmRules: p.rules.slice(0, 240) };
+}
+
+// ---------- one game ----------
+async function scanGame(kev, series, L, info, out) {
+  const slug = await findPmEvent(kev, L, info);
+  if (!slug) { out.unmatched.push(`${L.name}: ${kev.title}`); return; }
+  const [km, pe] = await Promise.all([get('k', `/markets?event_ticker=${kev.event_ticker}&limit=50`), get('p', '/v1/events/slug/' + slug)]);
+  const ev = pe?.event || pe; if (!ev) return;
+  const pms = (ev.markets || []).filter(m => m.active !== false && !m.closed && !m.hidden);
+  const game = `${L.name}: ${kev.title}`, start = ev.startTime || pms[0]?.gameStartTime || null;
+  out.games.push({ league: L.name, title: kev.title, kalshi: kev.event_ticker, pm: slug, start });
+  if (start && Date.parse(start) < Date.now() - 4 * 3600e3) return; // long over
+
+  // winners: Kalshi market per outcome (suffix = team code or TIE)
+  const kOut = new Map();
+  for (const m of km?.markets || []) if (m.status === 'active') kOut.set(m.ticker.split('-').pop(), kQuote(m));
+  const kTeams = [...kOut.keys()].filter(c => c !== 'TIE').sort((a, b) => (info.codes.startsWith(b) ? 1 : 0) - (info.codes.startsWith(a) ? 1 : 0));
+  const parts = slug.split('-'); const pmTeams = [parts[1], parts[2]];
+  const winners = pms.filter(m => /_(full_game|full_time)_winner$/.test(m.sportsMarketType || ''));
+  const pOut = new Map();
+  // Pair teams by NAME, never by position (Polymarket sometimes lists the two teams in the other order).
+  const nm = s => String(s || '').toLowerCase().replace(/\b(st|state)\b\.?/g, 'state').replace(/[^a-z ]/g, ' ').split(/\s+/).filter(w => w.length > 1);
+  const nameHit = (kName, words) => { const k = nm(kName); return k.length > 0 && k.every(w => words.includes(w)); };
+  if (winners.length === 1 && kTeams.length === 2) { // US style: one market; YES = the long side's team
+    const m = winners[0], sides = m.marketSides || [];
+    const longS = sides.find(s => s.long), shortS = sides.find(s => !s.long);
+    const words = s => nm(`${s?.team?.name || ''} ${s?.team?.alias || ''} ${s?.team?.safeName || ''} ${s?.description || ''} ${s?.team?.abbreviation || ''}`);
+    const kName = c => kOut.get(c)?.title.replace(/ wins?$/i, '') || c;
+    const aLong = nameHit(kName(kTeams[0]), words(longS)) || nameHit(kTeams[0], words(longS));
+    const bLong = nameHit(kName(kTeams[1]), words(longS)) || nameHit(kTeams[1], words(longS));
+    const aShort = nameHit(kName(kTeams[0]), words(shortS)) || nameHit(kTeams[0], words(shortS));
+    const bShort = nameHit(kName(kTeams[1]), words(shortS)) || nameHit(kTeams[1], words(shortS));
+    if (aLong && !bLong && (bShort || !aShort)) { pOut.set(kTeams[0], pmQuote(m, false)); pOut.set(kTeams[1], pmQuote(m, true)); }
+    else if (bLong && !aLong && (aShort || !bShort)) { pOut.set(kTeams[1], pmQuote(m, false)); pOut.set(kTeams[0], pmQuote(m, true)); }
+    else out.unmatched.push(`${L.name}: ${kev.title} (team names unclear: skipped)`);
+  } else { // soccer style: one YES/NO market per outcome; match the team code or name, "draw" = TIE
+    for (const m of winners) { const tail = m.slug.split('-').pop(); const side = (m.marketSides || []).find(s => s.long);
+      let code = tail === 'draw' ? 'TIE' : null;
+      if (!code) { code = kTeams.find(c => c.toLowerCase() === tail) || null;
+        if (!code) { const own = nm(`${side?.team?.name || ''} ${side?.team?.alias || ''} ${side?.team?.abbreviation || ''}`); const hits = own.trim() ? kTeams.filter(c => c !== 'TIE' && nameHit(kOut.get(c)?.title.replace(/ wins?$/i, ''), own)) : [];
+          code = hits.length === 1 ? hits[0] : null; if (!code) out.unmatched.push(`${L.name}: ${kev.title} (${tail}: team unclear, skipped)`); } } // the question names BOTH teams, so it can't decide (Brest market got paired with Paris FC, 11/26)
+      if (code && !pOut.has(code)) pOut.set(code, pmQuote(m, false)); }
+  }
+  for (const [code, k] of kOut) { const p = pOut.get(code); if (!p) continue;
+    const who = code === 'TIE' ? 'Draw' : (k.title.replace(/ wins?$/i, '') || code);
+    const r = compare(`${kev.event_ticker}|${code}`, `${who} to win`, k, p, { game, league: L.name, kind: 'winner', note: L.note || '', start }); if (r) out.rows.push(r); }
+
+  // player props (only near game time)
+  if (!L.props || (start && Date.parse(start) - Date.now() > arbCfg().propsWithinHours * 3600e3)) return;
+  const byType = {};
+  for (const m of pms) if (L.props[m.sportsMarketType]) (byType[m.sportsMarketType] ||= []).push(m);
+  for (const [type, list] of Object.entries(byType)) {
+    const r = await get('k', `/markets?event_ticker=${L.props[type]}-${info.suf}&limit=500`).catch(() => null);
+    const kp = new Map();
+    for (const m of r?.markets || []) if (m.status === 'active' && m.floor_strike != null) kp.set(norm(String(m.title).split(':')[0]) + '|' + lk(m.floor_strike), kQuote(m));
+    if (!kp.size) continue;
+    for (const m of list) {
+      const q = String(m.question || '').match(/Will (.+?) (?:record|have|score|throw|make) at least (\d+)/i);
+      const player = m.metadata?.playerName || q?.[1]; const line = m.line != null ? lk(m.line) : q ? +q[2] - 0.5 : null;
+      if (!player || line == null) continue;
+      const k = kp.get(norm(player) + '|' + line); if (!k) continue;
+      const stat = type.replace(/^(basketball|football)_player_/, '').replace(/_/g, ' ');
+      const row = compare(`${k.ticker}`, `${player} ${line + 0.5}+ ${stat}`, k, pmQuote(m, false), { game, league: L.name, kind: 'prop', note: '', start });
+      if (row) out.rows.push(row);
+    }
+  }
+}
+
+// ---------- cycle ----------
+const alerted = new Map();
+function logArb(o) { try { let A = []; try { A = JSON.parse(fs.readFileSync(LOG, 'utf8')); } catch {} A.push({ t: Date.now(), ...o }); fs.writeFileSync(LOG, JSON.stringify(A.slice(-3000))); } catch {} }
+async function notify(o) {
+  if (arbCfg().notify !== true) return; // lock alerts OFF unless Amos turns them on (config arb.notify)
+  const b = o.best, c = x => Math.round(x * 100) + '¢';
+  await require('./notify-style').send({ who: 'arb', verb: 'ARB LOCK', what: `${(b.profit * 100).toFixed(1)}c/pair`, priority: 3, tab: 'arb',
+    line1: `${o.label} (${o.game}): YES ${b.yesOn} ${c(b.yes)} + NO ${b.noOn} ${c(b.no)}`, line2: `Locks ${(b.profit * 100).toFixed(1)}¢ per $1 pair after fees.`, why: o.note || '' });
+}
+const S = { games: {}, futures: {} };
+const execCfg = () => ({ mode: 'paper', maxPerSideUsd: 50, ...(arbCfg().exec || {}) }); // daily/open caps: Amos sets them on the board
+function save(part, s) { S[part] = s; let paper = null; try { paper = EXEC.paperSummary(); } catch {}
+  const all = { ...S.games, heartbeat: Date.now(), futures: S.futures, exits: S.exits || null, brackets: S.brackets || null, paper, exec: execCfg(), skips: SKIPS.slice(0, 40).map(({ k, ...x }) => x) };
+  const tmp = STATE + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(all)); fs.renameSync(tmp, STATE); }
+
+function annualize(o, closes) { // a lock that settles in a year is worth far less than one that settles tonight
+  const t = Math.max(...closes.filter(Boolean).map(d => Date.parse(d)).filter(Number.isFinite), Date.now());
+  const days = Math.max(1, (t - Date.now()) / 864e5); o.days = Math.round(days);
+  o.annualPct = o.best.cost > 0 ? Math.round((o.best.profit / (o.best.cost + o.best.fees)) * (365 / days) * 100) : null; return o;
+}
+async function alertLocks(opps, gate) {
+  const C = arbCfg();
+  for (const o of opps) {
+    if (o.best.profit < C.minLockCents / 100 || (gate && !gate(o))) continue;
+    const k = o.key + '|' + o.best.yesOn, prev = alerted.get(k);
+    if (prev && Date.now() - prev.t < 60 * 60e3 && o.best.profit < prev.p + 0.01) continue;
+    alerted.set(k, { t: Date.now(), p: o.best.profit }); logArb(o); await notify(o);
+  }
+  await autoTrade(opps, gate);
+}
+// Bot buys only clean locks: no rule warnings (NFL ties / NHL OT), futures only when sure or confirmed by Amos
+const slugHits = new Map();
+const SKIPS = []; // why the bot passed on a lock (shown on the Arb tab)
+function skipped(o, why) { const k = o.label + '|' + why, prev = SKIPS.find(x => x.k === k); if (prev && Date.now() - prev.t < 10 * 60e3) return;
+  SKIPS.unshift({ k, t: Date.now(), label: o.label, game: o.game, why, cents: +(o.best.profit * 100).toFixed(1) }); if (SKIPS.length > 60) SKIPS.length = 60; }
+const slugBusy = s => Date.now() - (slugHits.get(s) || 0) < 30 * 60e3;
+async function autoTrade(opps, gate) {
+  const X = { ...arbCfg(), ...execCfg() };
+  if (X.mode !== 'paper' && X.mode !== 'live') return;
+  if (cfg().paused) { for (const o of opps) skipped(o, 'everything is paused (master pause)'); return; }
+  for (const o of opps) {
+    if (slugBusy(o.pm.slug)) { skipped(o, 'already traded this market in the last 30 min'); continue; }
+    if (o.best.profit < X.minLockCents / 100) { skipped(o, `under ${X.minLockCents}¢ per contract after fees`); continue; }
+    if (o.note && o.kind !== 'future') { skipped(o, 'rule risk: ' + o.note); continue; }
+    if (o.conf === 'check') { skipped(o, 'futures match not confirmed (tap ✓ Same question)'); continue; }
+    if (X.mode === 'live' && o.kind === 'winner' && SOCCER.has(o.league)) { skipped(o, 'soccer games: paper only until the draw-matching fix is verified'); continue; }
+    if (gate && !gate(o)) { skipped(o, 'settles too far out for the %/yr bar'); continue; }
+    // Futures go LIVE only on pairs Amos confirmed on the board, and only when both exchanges price them within 10¢ (paper still tests 'sure' ones)
+    if (X.mode === 'live' && o.kind === 'future' && (o.conf !== 'confirmed' || o.gap == null || Math.abs(o.gap) > 0.10)) { skipped(o, 'futures: live only for pairs you confirmed'); continue; }
+    try {
+      if (X.mode === 'live') {
+        const r = await LIVE.liveTrade(get, o, X, EXEC, notifyLive);
+        if (r && r.status && r.status !== 'missed') slugHits.set(o.pm.slug, Date.now());
+        if (r && r.status) { console.log(`[arb LIVE] ${r.label}: ${r.status} ${r.contracts} pairs ${r.status === 'locked' ? '+$' + r.profit : ''} | ${r.steps.join(' → ')}`); if (r.status === 'locked') await notifyLive({ rec: r }); else if (/error/.test(r.status)) await notifyLive({ rec: r, failed: true }); }
+        else if (r && r.skipped) { skipped(o, r.skipped); console.log(`[arb LIVE] skip ${o.label}: ${r.skipped}`); }
+      } else { const r = await EXEC.paperTrade(get, o, X); if (r && r.skipped) skipped(o, r.skipped); if (r && !r.skipped) slugHits.set(o.pm.slug, Date.now()); if (r && !r.skipped) console.log(`[arb paper] ${r.label}: ${r.contracts} pairs, +$${r.profit}`); }
+    } catch (e) { console.warn('[arb exec]', e.message); }
+  }
+}
+let lastFailAlert = 0;
+async function notifyLive({ rec, halt, failed }) {
+  if (!rec) return; const S = require('./notify-style'), $ = x => '$' + (+x || 0).toFixed(2);
+  if (halt) return S.send({ who: 'arb', verb: 'ARB HALTED', what: 'one leg needs you', priority: 5, tab: 'arb', tags: ['rotating_light'],
+    line1: `Check both exchanges, then clear the halt on the Arb tab.`, line2: rec.label, why: (rec.steps || []).join(' > ') });
+  if (failed) { if (Date.now() - lastFailAlert < 60 * 60e3) return; lastFailAlert = Date.now(); // at most one per hour
+    return S.send({ who: 'arb', verb: 'ARB ORDER FAILED', what: 'nothing bought', priority: 3, tab: 'arb',
+      line1: `Nothing was bought. The bot keeps trying.`, line2: rec.label, why: (rec.steps || []).join(' > ') }); }
+  return S.send({ who: 'arb', verb: 'ARB LOCKED', what: `+${$(rec.profit)}`, priority: 4, tab: 'arb',
+    line1: `${rec.contracts} pairs: YES on ${rec.yesOn} + NO on ${rec.noOn}. Hold both to settlement.`,
+    line2: `In ${$(rec.yCost + rec.nCost + rec.fees)} -> pays ${$(rec.contracts)} win or lose.`, why: rec.label });
+}
+
+// ---------- futures / everything-else cycle ----------
+const SKIP = new Set([...Object.keys(LEAGUES), ...Object.values(LEAGUES).flatMap(L => Object.values(L.props || {}))]);
+async function futuresCycle() {
+  const C = arbCfg(), t0 = Date.now();
+  save('futures', { ...S.futures, scanning: 'loading Kalshi' });
+  const K = await FUT.kalshiUniverse(get, s => SKIP.has(s) || /^KXMVE/.test(s));
+  save('futures', { ...S.futures, scanning: 'loading Polymarket' });
+  const P = await FUT.pmUniverse(get);
+  save('futures', { ...S.futures, scanning: 'matching' });
+  const ix = FUT.buildIndex(K), M = FUT.match(P, K, ix);
+  const rows = [];
+  for (const m of M) {
+    const k = { yesAsk: m.k.yesAsk, yesBid: m.k.yesBid, noAsk: m.k.noAsk, noBid: m.k.noBid, ticker: m.k.ticker, rules: m.k.rules, title: m.k.title };
+    const p = { yesAsk: m.p.yesAsk, yesBid: m.p.yesBid, noAsk: m.p.yesBid == null ? null : +(1 - m.p.yesBid).toFixed(4), noBid: m.p.yesAsk == null ? null : +(1 - m.p.yesAsk).toFixed(4), slug: m.p.slug, fee: m.p.fee, rules: m.p.rules };
+    const label = `${m.p.eventTitle}${m.p.outcome ? ': ' + m.p.outcome : ''}`;
+    const r = compare(m.id, label, k, p, { game: `${m.p.cat || ''} · Kalshi: ${m.k.eventTitle}${m.k.outcome ? ' → ' + m.k.outcome : ''}`, league: m.p.cat, kind: 'future',
+      conf: m.conf, score: +m.score.toFixed(2), dateGapDays: m.days, pairId: m.id, kTitle: m.k.title, note: m.boundary ? 'Edge-number mismatch: one side is "above X", the other "X or more". If it lands exactly on X, both legs lose. Not a lock.' : m.conf === 'check' ? 'Auto-matched by text: confirm it is the same question before buying.' : '', boundary: !!m.boundary });
+    if (r) { try { const rc = require('./rules').check(m.k.rules, m.p.rules, m.k.close, m.p.close); r.ruleCheck = rc;
+        if (!rc.ok) { r.conf = 'check'; r.note = 'Rules differ: ' + rc.issues.join(' ') + (r.note ? ' ' + r.note : ''); } else if (rc.warnings.length) r.note = (r.note ? r.note + ' ' : '') + 'Heads-up: ' + rc.warnings.join(' '); } catch {}
+      rows.push(annualize(r, [m.p.close, m.k.close])); }
+  }
+  const opps = rows.filter(r => r.best.profit > 0).sort((a, b) => (b.annualPct ?? 0) - (a.annualPct ?? 0));
+  const gaps = rows.filter(r => r.gap != null && Math.abs(r.gap) >= C.gapCents / 100 && r.conf !== 'check').sort((a, b) => Math.abs(b.gap) - Math.abs(a.gap));
+  const cats = {}; for (const r of rows) cats[r.league || '?'] = (cats[r.league || '?'] || 0) + 1;
+  save('futures', { scanning: null, updated: Date.now(), ms: Date.now() - t0, kalshiMarkets: K.length, pmMarkets: P.length, matched: rows.length,
+    high: rows.filter(r => r.conf !== 'check').length, cats, opps: opps.slice(0, 60), gaps: gaps.slice(0, 40),
+    toReview: rows.filter(r => r.conf === 'check' && r.best.profit > -0.02).sort((a, b) => b.best.profit - a.best.profit).slice(0, 40) });
+  await alertLocks(opps, o => o.conf !== 'check' && (o.days <= 30 || (o.annualPct ?? 0) >= C.minAnnualPct));
+  console.log(`[arb futures] Kalshi ${K.length} · Polymarket ${P.length} · matched ${rows.length} (${rows.filter(r => r.conf !== 'check').length} sure) · ${opps.length} locks (${Math.round((Date.now() - t0) / 1000)}s)`);
+}
+
+async function cycle() {
+  const C = arbCfg(), t0 = Date.now();
+  const out = { rows: [], games: [], unmatched: [], errors: [] };
+  const today = new Date(Date.now() - 6 * 3600e3).toISOString().slice(0, 10), until = shiftDate(today, C.daysAhead);
+  for (const [series, L] of Object.entries(LEAGUES)) {
+    try { save('games', { ...S.games, scanning: L.name, scanGames: out.games.length }); } catch {}
+    let evs = [];
+    try { evs = (await get('k', `/events?series_ticker=${series}&status=open&limit=200`))?.events || []; } catch (e) { out.errors.push(e.message); continue; }
+    for (const kev of evs) {
+      const info = parseSuffix(kev.event_ticker); if (!info || info.date < today || info.date > until) continue;
+      try { await scanGame(kev, series, L, info, out); } catch (e) { out.errors.push(`${kev.event_ticker}: ${e.message}`); }
+    }
+  }
+  const opps = out.rows.filter(r => r.best.profit > 0).sort((a, b) => b.best.profit - a.best.profit);
+  const gaps = out.rows.filter(r => r.gap != null && Math.abs(r.gap) >= C.gapCents / 100).sort((a, b) => Math.abs(b.gap) - Math.abs(a.gap));
+  const leagues = {}; for (const g of out.games) leagues[g.league] = (leagues[g.league] || 0) + 1;
+  save('games', { scanning: null, updated: Date.now(), ms: Date.now() - t0, mode: 'alerts only', games: out.games.length, leagues, compared: out.rows.length, matched: out.rows.length,
+    opps: opps.slice(0, 50), gaps: gaps.slice(0, 50), nearMisses: out.rows.filter(r => r.best.profit <= 0).sort((a, b) => b.best.profit - a.best.profit).slice(0, 10),
+    unmatched: out.unmatched.slice(0, 40), errors: out.errors.slice(0, 20), error: out.errors[0] || null });
+  for (const o of opps) annualize(o, [o.start]);
+  await alertLocks(opps);
+  console.log(`[arb] ${out.games.length} games, ${out.rows.length} compared, ${opps.length} locks, ${gaps.length} gaps, ${out.unmatched.length} unmatched (${Math.round((Date.now() - t0) / 1000)}s)`);
+}
+
+async function futuresLoop() {
+  await sleep(20e3);
+  for (;;) {
+    const C = arbCfg();
+    if (C.enabled !== false && C.futures !== false) { try { await futuresCycle(); } catch (e) { console.warn('[arb futures]', e.message); save('futures', { ...S.futures, scanning: null, error: e.message }); } }
+    await sleep(Math.max(2, +C.futuresMin || 5) * 60e3);
+  }
+}
+async function bracketLoop() { // one-exchange locks on Kalshi bracket / multi-outcome events (scan + alert only)
+  await sleep(90e3);
+  for (;;) { const C = arbCfg(); if (C.enabled !== false && C.brackets !== false) { try { S.brackets = await require('./brackets').scan(get); save('brackets', S.brackets);
+      console.log(`[arb brackets] ${S.brackets.mutuallyExclusive} bracket events, ${S.brackets.found} locks (${S.brackets.secs}s)`); } catch (e) { console.warn('[arb brackets]', e.message); } }
+    await sleep(Math.max(10, +C.bracketMin || 20) * 60e3); }
+}
+async function exitLoop() { // open live locks: can both legs be sold now for at least the settlement profit?
+  await sleep(45e3);
+  for (;;) { try { const L0 = require('./arb-live'); const n = await L0.settleLocks(); if (n) console.log('[arb] settled', n, 'lock(s)'); } catch (e) { console.warn('[arb settle]', e.message); } // Artie lives here, so he marks his own locks settled
+    try { const X = { ...arbCfg(), ...execCfg() }; if (X.mode === 'live') { const L = require('./arb-live'); S.exits = { t: Date.now(), mode: X.earlyExit || 'alert', list: await L.earlyExitScan(X, get, require('./notify-style')) }; save('exits', S.exits); } } catch (e) { console.warn('[arb exit scan]', e.message); }
+    await sleep(5 * 60e3); }
+}
+async function main() {
+  console.log('[arb] Kalshi ↔ Polymarket arb bot started (alerts only)');
+  futuresLoop(); exitLoop(); bracketLoop();
+  for (;;) {
+    const C = arbCfg();
+    if (C.enabled === false) { await sleep(60e3); continue; }
+    try { await cycle(); } catch (e) { console.warn('[arb]', e.message); }
+    await sleep(Math.max(30, +C.cycleSec || 90) * 1000);
+  }
+}
+if (require.main === module) main();
+module.exports = { cycle, futuresCycle, parseSuffix, compare, pmQuote, kQuote, lk };
