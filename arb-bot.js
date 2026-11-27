@@ -349,7 +349,7 @@ async function futuresLoop() {
 }
 async function bracketLoop() { // one-exchange locks on Kalshi bracket / multi-outcome events (scan + alert only)
   await sleep(90e3);
-  for (;;) { const C = arbCfg(); if (C.enabled !== false && C.brackets !== false) { try { S.brackets = await require('./brackets').scan(get); save('brackets', S.brackets);
+  for (;;) { const C = arbCfg(); if (C.enabled !== false && C.brackets !== false) { try { S.brackets = await require('./brackets').scan(get); try { S.brackets.pm = await require('./brackets').scanPmRanges(get); console.log(`[arb brackets] Polymarket ranges: ${S.brackets.pm.rangeMarkets} range markets, ${S.brackets.pm.complete}/${S.brackets.pm.ladders} proven complete ladders, ${S.brackets.pm.found} locks (${S.brackets.pm.secs}s)`); } catch (e) { console.warn('[arb pm ranges]', e.message); } save('brackets', S.brackets);
       console.log(`[arb brackets] ${S.brackets.mutuallyExclusive} bracket events, ${S.brackets.found} locks (${S.brackets.secs}s)`); } catch (e) { console.warn('[arb brackets]', e.message); } }
     await sleep(Math.max(10, +C.bracketMin || 20) * 60e3); }
 }
