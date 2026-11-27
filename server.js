@@ -616,7 +616,7 @@ async function buildPicks(force) {
   let picksView = null;
   if (B.config().viewerMode) { const base = String(B.config().garyOrdersUrl || '').replace(/\/api\/gary-orders.*$/, '');
     if (/^https?:\/\//.test(base) && (force || Date.now() - PROD_PICKS.t > 60e3 || !PROD_PICKS.v)) {
-      try { const r = await fetch(base + '/api/picks', { signal: AbortSignal.timeout(PROD_PICKS.v ? 10000 : 15000) }); if (r.ok) { const j = await r.json(); delete j.account; delete j.limits; delete j.books; delete j.updated; PROD_PICKS = { t: Date.now(), v: { ...j, source: 'prod' } }; PICKS_PROXY = { ok: true, t: Date.now() }; } else PICKS_PROXY = { ok: false, t: Date.now(), error: 'HTTP ' + r.status }; }
+      try { const u0 = base + '/api/picks', r = await fetch(u0, { signal: AbortSignal.timeout(PROD_PICKS.v ? 10000 : 15000) }).catch(async () => { await new Promise(z => setTimeout(z, 5000)); return fetch(u0, { signal: AbortSignal.timeout(15000) }); }); if (r.ok) { const j = await r.json(); delete j.account; delete j.limits; delete j.books; delete j.updated; PROD_PICKS = { t: Date.now(), v: { ...j, source: 'prod' } }; PICKS_PROXY = { ok: true, t: Date.now() }; } else PICKS_PROXY = { ok: false, t: Date.now(), error: 'HTTP ' + r.status }; }
       catch (e) { PICKS_PROXY = { ok: false, t: Date.now(), error: e.message }; PROD_PICKS.t = Date.now(); } }
     picksView = PROD_PICKS.v ? { ...PROD_PICKS.v, ...(PICKS_PROXY?.ok === false ? { stale: true } : {}) } : null; }
   const out = { ...(picksView || PK.summary({ excludeSlugs: amosSlugs })), limits: ACC.limits(), books: B.status(), account, updated: Date.now() };
@@ -1100,7 +1100,7 @@ async function syncGaryOrders() {
   const url = String(B.config().garyOrdersUrl || '').trim();
   if (!/^https?:\/\//i.test(url)) return;
   try {
-    const r = await fetch(url, { signal: AbortSignal.timeout(20000) });
+    let r; try { r = await fetch(url, { signal: AbortSignal.timeout(20000) }); } catch (e) { await new Promise(z => setTimeout(z, 5000)); r = await fetch(url, { signal: AbortSignal.timeout(20000) }); } // one retry: Gary's link blips for seconds during his Tailscale restarts
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const j = await r.json();
     if (!j || !Array.isArray(j.orders)) throw new Error('bad payload');
