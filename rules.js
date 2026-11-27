@@ -15,19 +15,22 @@ function dates(t) { const s = norm(t), out = [];
   for (const m of s.matchAll(new RegExp(`(${MONTHS})\\s+(\\d{1,2})(?:st|nd|rd|th)?,?\\s+(20\\d\\d)`, 'g'))) { const d = Date.parse(`${m[1]} ${m[2]}, ${m[3]}`); if (d) out.push(d); }
   for (const m of s.matchAll(/(20\d\d)-(\d\d)-(\d\d)/g)) { const d = Date.parse(`${m[1]}-${m[2]}-${m[3]}`); if (d) out.push(d); }
   return out; }
-function bound(t) { const s = norm(t);
-  const strict = /\b(above|over|more than|greater than|exceeds?|higher than|below|under|less than|fewer than)\s*\$?-?\d/.test(s), incl = /\d\s*\+|\bor (more|higher|above|less|fewer|lower|below)\b|\bat (least|most)\b|greater than or equal|less than or equal/.test(s);
-  return strict && !incl ? 'strict' : incl && !strict ? 'incl' : null; }
+function edgeKind(t) { const s = String(t || '').toLowerCase().replace(/,/g, '');
+  const incl = /≥|≤|>=|<=|\d\s*\+|\bor (more|higher|above|greater|less|fewer|lower|below)\b|\bat (least|most)\b|\bor (equal|greater)|greater than or equal|less than or equal|\bgte?\d|\blte?\d/.test(s);
+  const strict = /(^|[^<>=])[<>](?!=)\s*\$?-?\d|\b(above|over|more than|greater than|exceeds?|higher than|below|under|less than|fewer than)\s*\$?-?\d/.test(s.replace(/greater than or equal|less than or equal|or (more|higher|above|greater|less|fewer|lower|below)/g, ''));
+  return strict && !incl ? 'strict' : incl && !strict ? 'incl' : (strict && incl ? 'mixed' : null); }
+function bound(t) { const k = edgeKind(t); return k === 'strict' || k === 'incl' ? k : null; }
 const fiftyFifty = t => /50[ -/]?50|fifty|split (?:evenly|equally)|refund|void|cancel+ed market/.test(norm(t));
 function check(kRules, pRules, kClose, pClose) {
-  const issues = [], K = norm(kRules), P = norm(pRules);
+  const issues = [], warnings0 = [], K = norm(kRules), P = norm(pRules);
   if (!K || !P) return { ok: false, issues: ['One exchange gave no rule text to compare.'] };
   const sk = sources(K), sp = sources(P);
   if (sk.size && sp.size && ![...sk].some(x => [...sp].some(y => x.includes(y) || y.includes(x)))) issues.push(`Different resolution sources: Kalshi uses ${[...sk].slice(0, 3).join(', ')}; Polymarket uses ${[...sp].slice(0, 3).join(', ')}.`);
-  const bk = bound(K), bp = bound(P); if (bk && bp && bk !== bp) issues.push(`Edge number counts differently: Kalshi is "${bk === 'strict' ? 'above X' : 'X or more'}", Polymarket is "${bp === 'strict' ? 'above X' : 'X or more'}".`);
+  const bk = bound(K), bp = bound(P), mk = edgeKind(K), mp = edgeKind(P); if ((mk === 'mixed') !== (mp === 'mixed') && (bk || bp)) warnings0.push('Edge wording is mixed on one side (both "above X" and "X or more" appear). Check which one settles.');
+  if (bk && bp && bk !== bp) issues.push(`Edge number counts differently: Kalshi is "${bk === 'strict' ? 'above X' : 'X or more'}", Polymarket is "${bp === 'strict' ? 'above X' : 'X or more'}".`);
   const dk = dates(K), dp = dates(P); if (dk.length && dp.length) { const a = Math.max(...dk), b = Math.max(...dp); if (Math.abs(a - b) > 1.5 * 864e5) issues.push(`Different deadlines in the rules: Kalshi ${new Date(a).toDateString()}, Polymarket ${new Date(b).toDateString()}.`); }
   else if (kClose && pClose && Math.abs(Date.parse(kClose) - Date.parse(pClose)) > 3 * 864e5) issues.push('Markets close more than 3 days apart.');
-  const warnings = []; if (fiftyFifty(K) !== fiftyFifty(P)) warnings.push(`Only ${fiftyFifty(K) ? 'Kalshi' : 'Polymarket'} mentions a 50/50, refund or cancel rule. If that's triggered, the legs could settle differently.`);
+  const warnings = [...warnings0]; if (fiftyFifty(K) !== fiftyFifty(P)) warnings.push(`Only ${fiftyFifty(K) ? 'Kalshi' : 'Polymarket'} mentions a 50/50, refund or cancel rule. If that's triggered, the legs could settle differently.`);
   return { ok: !issues.length, issues, warnings };
 }
 module.exports = { check, sources, dates, bound };

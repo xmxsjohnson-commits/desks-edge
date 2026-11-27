@@ -86,10 +86,14 @@ function dateOk(a, b) { // resolution dates roughly line up (ignore Kalshi's far
   const days = Math.abs(Date.parse(a) - Date.parse(b)) / 864e5; return { ok: days <= 45, days: Math.round(days) };
 }
 // 'above 82' (83+ wins) vs '82+' / '82 or more' (82 wins): at exactly 82 both legs of a lock lose. Never call those the same question.
-function bound(...parts) { const t = parts.filter(Boolean).join(' ').toLowerCase();
-  const strict = /\b(above|over|more than|greater than|exceeds?|higher than|below|under|less than|fewer than)\s*\$?-?\d/.test(t);
-  const incl = /\d\s*\+|\bor (more|higher|above|less|fewer|lower|below)\b|\bat (least|most)\b|\bgte?\d|\blte?\d/.test(t);
-  return strict && !incl ? 'strict' : incl && !strict ? 'incl' : null; }
+function edgeKind(t) { const s = String(t || '').toLowerCase().replace(/,/g, '');
+  const incl = /≥|≤|>=|<=|\d\s*\+|\bor (more|higher|above|greater|less|fewer|lower|below)\b|\bat (least|most)\b|\bor (equal|greater)|greater than or equal|less than or equal|\bgte?\d|\blte?\d/.test(s);
+  const strict = /(^|[^<>=])[<>](?!=)\s*\$?-?\d|\b(above|over|more than|greater than|exceeds?|higher than|below|under|less than|fewer than)\s*\$?-?\d/.test(s.replace(/greater than or equal|less than or equal|or (more|higher|above|greater|less|fewer|lower|below)/g, ''));
+  return strict && !incl ? 'strict' : incl && !strict ? 'incl' : (strict && incl ? 'mixed' : null); }
+function bound(...parts) { // most specific text wins: outcome, then subtitle, then the whole question
+  for (const t of parts.filter(Boolean)) { const k = edgeKind(t); if (k === 'strict' || k === 'incl') return k; }
+  return null; }
+const hasNum = (...parts) => /\d/.test(parts.filter(Boolean).join(' '));
 function match(P, K, ix) {
   const pairs = loadPairs(), out = [];
   for (const p of P) {
@@ -120,11 +124,12 @@ function match(P, K, ix) {
     const evP = new Set([...words(p.eventTitle), ...words(p.sub)]), evK = new Set([...words(best.k.eventTitle), ...words(best.k.sub)]);
     const sameQ = [...evP].every(t => evK.has(t)) && [...evK].every(t => evP.has(t));
     let conf = best.confirmed ? 'confirmed' : sameQ && best.dateOk && (best.outSim == null || best.outSim >= 0.95) ? 'high' : 'check';
-    const bP = bound(p.eventTitle, p.sub, p.outcome, p.slug), bK = bound(best.k.eventTitle, best.k.sub, best.k.outcome);
+    const bP = bound(p.outcome, p.sub, p.eventTitle, p.slug), bK = bound(best.k.outcome, best.k.sub, best.k.eventTitle);
     const boundary = !!(bP && bK && bP !== bK); if (boundary) conf = 'check'; // even if confirmed: the edge number loses both legs
-    out.push({ p, ...best, conf, boundary });
+    const boundUnknown = !boundary && hasNum(p.outcome, p.sub, p.eventTitle) && hasNum(best.k.outcome, best.k.sub, best.k.eventTitle) && (!bP || !bK) && /\d{2,}/.test(`${p.outcome} ${best.k.outcome}`);
+    out.push({ p, ...best, conf, boundary, boundUnknown });
   }
   return out;
 }
 
-module.exports = { kalshiUniverse, pmUniverse, buildIndex, match, setPair, loadPairs, words };
+module.exports = { edgeKind, bound, kalshiUniverse, pmUniverse, buildIndex, match, setPair, loadPairs, words };
