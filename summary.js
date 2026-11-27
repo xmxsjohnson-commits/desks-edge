@@ -13,7 +13,7 @@
 // minus the exit fee Θ·p·(1−p) per contract, times qty, minus cost.
 // Total account value = cash + open positions valued that way.
 
-const FEE_THETA = 0.07;
+const FEE_THETA = 0.095;
 
 function feePerContract(price) {
   const p = +price;

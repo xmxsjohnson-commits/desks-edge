@@ -88,27 +88,15 @@ function halted() { try { return JSON.parse(fs.readFileSync(HALT, 'utf8')); } ca
 function halt(reason, rec) { fs.writeFileSync(HALT, JSON.stringify({ t: Date.now(), reason, rec })); }
 function clearHalt() { try { fs.unlinkSync(HALT); } catch { fs.writeFileSync(HALT, 'null'); } }
 function liveSummary() {
-  const L = readLive().filter(x => x.status === 'locked'), today = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Chicago' }), wk = Date.now() - 7 * 864e5;
+  const L = readLive().filter(x => x.status === 'locked'), today = new Date().toISOString().slice(0, 10), wk = Date.now() - 7 * 864e5;
   const sum = xs => ({ locks: xs.length, deployed: +xs.reduce((t, x) => t + x.yCost + x.nCost + x.fees, 0).toFixed(2), profit: +xs.reduce((t, x) => t + x.profit, 0).toFixed(2) });
   const open = L.filter(x => !x.settled);
   return { today: sum(L.filter(x => x.day === today)), week: sum(L.filter(x => x.t >= wk)), openUsd: +open.reduce((t, x) => t + x.yCost + x.nCost, 0).toFixed(2),
-    recent: readLive().slice(-20).reverse(), halted: halted(),
-    // every live attempt, oldest first, for the Arb tab's performance chart
-    history: readLive().map(x => ({ t: x.t, day: x.day, label: x.label, kind: x.kind || 'game', status: x.status, cost: +((x.yCost || 0) + (x.nCost || 0) + (x.fees || 0)).toFixed(2),
-      profit: x.status === 'locked' ? +(x.profit || 0) : 0, loss: +(x.loss || 0), settled: !!x.settled, result: x.result || null })) };
+    recent: readLive().slice(-20).reverse(), halted: halted() };
 }
 
 // ---------- the trade ----------
 let busy = false;
-// ---------- low-cash alert: Artie found a lock but the right wallet is short. One ping per wallet per 6 hours. ----------
-const SHARD_NAME = { 0: 'football / hockey / soccer engine', 3: 'basketball engine' }, LOW_SENT = new Map();
-function lowCash(key, where, have, need, label, cashBy) {
-  if (Date.now() - (LOW_SENT.get(key) || 0) < 6 * 3600e3) return; LOW_SENT.set(key, Date.now());
-  const others = cashBy ? Object.entries(cashBy).filter(([s, v]) => key !== 'k' + s && +v >= need - have + 1).map(([s, v]) => `${SHARD_NAME[s] || 'engine ' + s} has $${(+v).toFixed(2)}`) : [];
-  try { require('./notify-style').send({ who: 'arb', verb: 'LOW CASH', what: where, priority: 4, tab: 'settings',
-    line1: `Artie skipped a lock (${label}): ${where} has $${(+have).toFixed(2)}, needs about $${(+need).toFixed(2)}.`,
-    line2: others.length ? `Move $${Math.ceil(need - have + 1)} over in Settings → Kalshi & arb bot (${others.join('; ')}).` : (key === 'pm' ? 'Add cash to Polymarket to catch more locks.' : 'Add cash to Kalshi, or move it between engines in Settings → Kalshi & arb bot.') }).catch(() => {}); } catch {}
-}
 async function liveTrade(get, o, X, EXEC, notify) {
   if (busy) return null; busy = true;
   try {
@@ -116,22 +104,22 @@ async function liveTrade(get, o, X, EXEC, notify) {
     const L = EXEC.legsFor(o);
     const [kL, pL] = await Promise.all([EXEC.kalshiLadder(get, L.kalshi.ticker, L.kalshi.side), EXEC.pmLadder(get, L.pm.slug, L.pm.side)]);
     const kIsYes = o.best.yesOn === 'Kalshi';
-    const kFee = p => 0.07 * p * (1 - p), pFee = p => (L.pm.fee ?? 0.07) * p * (1 - p);
+    const kFee = p => 0.07 * p * (1 - p), pFee = p => (L.pm.fee ?? 0.095) * p * (1 - p);
     const s = EXEC.size(kIsYes ? kL : pL, kIsYes ? pL : kL, { yesFee: kIsYes ? kFee : pFee, noFee: kIsYes ? pFee : kFee, maxPerSideUsd: +X.maxPerSideUsd, minProfit: (+X.minLockCents || 2) / 100 });
-    if (s.n < (+X.minContracts || 5) || s.profit < (+X.minLockUsd || 0.10)) return { skipped: s.n < 1 ? 'no contracts left at a lock price' : `too small: ${s.n} contracts, +$${s.profit.toFixed(2)} (needs 5+ and $0.10+)` };
+    if (s.n < (+X.minContracts || 5) || s.profit < (+X.minLockUsd || 0.10)) return null; // tiny locks die to per-order fee rounding
     const n = s.n, kCost = kIsYes ? s.yCost : s.nCost, pCost = kIsYes ? s.nCost : s.yCost;
     // worst price on each ladder for n contracts = our fill-or-kill limit
     const worst = (lad, q) => { let left = q; for (const l of lad) { left -= l.q; if (left <= 0) return l.p; } return null; };
-    const kPx = worst(kL, n), pPx = worst(pL, n); if (kPx == null || pPx == null) return { skipped: 'order book too thin' };
+    const kPx = worst(kL, n), pPx = worst(pL, n); if (kPx == null || pPx == null) return null;
     // own caps (Amos's numbers)
-    const today = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Chicago' }), all = readLive(), locked = all.filter(x => x.status === 'locked');
+    const today = new Date().toISOString().slice(0, 10), all = readLive(), locked = all.filter(x => x.status === 'locked');
     const spentToday = locked.filter(x => x.day === today).reduce((t, x) => t + x.yCost + x.nCost, 0);
     const openUsd = locked.filter(x => !x.settled).reduce((t, x) => t + x.yCost + x.nCost, 0);
     if (spentToday + kCost + pCost > +X.dailyCapUsd) return { skipped: 'daily cap' };
     if (+X.maxOpenUsd && openUsd + kCost + pCost > +X.maxOpenUsd) return { skipped: 'open cap' };
     const shard = await marketShard(L.kalshi.ticker), cashBy = await kalshiShardCash(), kb = cashBy[shard] || 0; // Kalshi only spends cash on the market's own engine (shard)
-    if (kb < n * kPx + 1) { lowCash('k' + shard, `Kalshi ${SHARD_NAME[shard] || 'engine ' + shard}`, kb, n * kPx + 1, o.label, cashBy); return { skipped: `Kalshi shard ${shard} cash $${kb.toFixed(2)}` }; }
-    const pc = await pmCash(); if (Number.isFinite(pc) && pc < n * pPx + 1) { lowCash('pm', 'Polymarket', pc, n * pPx + 1, o.label, null); return { skipped: `Polymarket cash $${pc.toFixed(2)}` }; }
+    if (kb < n * kPx + 1) return { skipped: `Kalshi shard ${shard} cash $${kb.toFixed(2)}` };
+    const pc = await pmCash(); if (Number.isFinite(pc) && pc < n * pPx + 1) return { skipped: `Polymarket cash $${pc.toFixed(2)}` };
 
     try { await pmPreview({ slug: L.pm.slug, side: L.pm.side, price: pPx, qty: n }); } // Polymarket would accept it? else buy nothing anywhere
     catch (e) { return { skipped: `Polymarket preview refused: ${e.message.slice(0, 120)}` }; }
@@ -202,76 +190,4 @@ function todayNumbers(day = new Date().toLocaleDateString('en-CA', { timeZone: '
   return { locks: locked.length, lockedProfit: +locked.reduce((a, r) => a + r.profit, 0).toFixed(2), missed: A.filter(r => r.status === 'missed').length,
     unwound: A.filter(r => r.status === 'unwound').length, errors: A.filter(r => /error/.test(r.status)).length, loss: +lost.toFixed(2), net: +(locked.reduce((a, r) => a + r.profit, 0) + lost).toFixed(2) };
 }
-
-// ---------- early exit: sell BOTH legs of a lock when that pays at least as much as waiting for settlement ----------
-// A lock pays $1 per pair at settlement. If the two legs' bids, after fees, already add up to that profit (or more), selling now
-// gives the same money days sooner and frees the cash for new locks. Both legs sell all-or-nothing; Kalshi first.
-const exNum = v => { const n = parseFloat(v && typeof v === 'object' ? v.value : v); return Number.isFinite(n) ? n : null; };
-async function pubGet(which, p) {
-  if (which === 'k') { const r = await fetch(K + p, { signal: AbortSignal.timeout(10000) }); if (!r.ok) throw new Error('Kalshi ' + r.status); return r.json(); }
-  return ACC._get(p);
-}
-function walk(ladder, n, fee) { // ladder sorted best (highest) bid first; returns proceeds after fees and the worst price used
-  let left = n, gross = 0, fees = 0, worst = null;
-  for (const l of ladder) { const q = Math.min(left, l.q); if (q <= 0) continue; gross += q * l.p; fees += q * fee(l.p); worst = l.p; left -= q; if (left <= 1e-9) break; }
-  return left > 1e-9 ? null : { gross, fees, net: gross - fees, worst };
-}
-async function exitQuote(r, get = pubGet) {
-  const n = +r.contracts; if (!(n > 0)) return null;
-  const ob = (await get('k', `/markets/${r.kalshi.ticker}/orderbook`))?.orderbook_fp || {};
-  const kl = ((r.kalshi.side === 'yes' ? ob.yes_dollars : ob.no_dollars) || []).map(([p, q]) => ({ p: +p, q: +q })).filter(x => x.q > 0 && x.p > 0).sort((a, b) => b.p - a.p);
-  const d = (await get('p', `/v1/markets/${r.pm.slug}/book`))?.marketData || {};
-  const pl = (r.pm.side === 'long' ? (d.bids || []).map(o => ({ p: exNum(o.px), q: +o.qty })) : (d.offers || []).map(o => ({ p: +(1 - exNum(o.px)).toFixed(4), q: +o.qty })))
-    .filter(x => x.p != null && x.p > 0 && x.q > 0).sort((a, b) => b.p - a.p);
-  const k = walk(kl, n, p => 0.07 * p * (1 - p)), pmC = r.kind === 'future' ? 0.11 : 0.07, pm = walk(pl, n, p => pmC * p * (1 - p)); // futures: keep Polymarket's stated 0.11 (unmeasured) so exits stay conservative
-  if (!k || !pm) return { n, depth: false };
-  const cost = (+r.yCost || 0) + (+r.nCost || 0) + (+r.fees || 0), proceeds = k.net + pm.net, gain = proceeds - cost;
-  return { n, depth: true, kPx: k.worst, pPx: pm.worst, proceeds: +proceeds.toFixed(2), cost: +cost.toFixed(2), gain: +gain.toFixed(2), hold: +(+r.profit).toFixed(2), worthIt: gain > 0 && gain >= +r.profit - 0.005 };
-}
-async function pmSellFok({ slug, side, price, qty }) { // side 'long' | 'short'; price = named price we receive for that side
-  const wire = side === 'long' ? +price : 1 - +price;
-  const res = await ACC._post('/v1/orders', { marketSlug: slug, intent: side === 'long' ? 'ORDER_INTENT_SELL_LONG' : 'ORDER_INTENT_SELL_SHORT', type: 'ORDER_TYPE_LIMIT',
-    price: { value: wire.toFixed(2), currency: 'USD' }, quantity: qty, tif: 'TIME_IN_FORCE_FILL_OR_KILL', manualOrderIndicator: 'MANUAL_ORDER_INDICATOR_AUTOMATIC' });
-  const id = res.id || res.order?.id || null; let o = null;
-  for (let i = 0; i < 6 && id; i++) { await sleep(i ? 500 : 250); try { o = await ACC.fetchOrder(id); } catch {} if (o && /FILLED|CANCELED|REJECTED|EXPIRED/.test(String(o.state))) break; }
-  const cum = o ? parseFloat(o.cumQuantity ?? o.filledQuantity ?? 0) || 0 : 0;
-  const filled = o && /FILLED/.test(String(o.state)) && !/PARTIAL/.test(String(o.state)) ? (cum || +o.quantity || 0) : cum;
-  return { id, state: o?.state || null, filled };
-}
-async function earlyExit(key, { get = pubGet, by = 'bot' } = {}) {
-  if (halted()) throw new Error('Arb bot is halted. Clear the halt first.');
-  const A = readLive(), r = A.find(x => (x.key === key || String(x.t) === String(key)) && x.status === 'locked' && !x.settled && x.mode === 'live');
-  if (!r) throw new Error('No open live lock with that id.');
-  const q = await exitQuote(r, get); if (!q?.depth) throw new Error('Not enough buyers on both books to sell every contract.');
-  if (!q.worthIt) throw new Error(`Selling now pays $${q.gain.toFixed(2)}; holding pays $${q.hold.toFixed(2)}. Not worth it yet.`);
-  const steps = [];
-  const k = await kalshiOrder({ ticker: r.kalshi.ticker, side: r.kalshi.side, action: 'sell', count: q.n, price: q.kPx, tif: 'fill_or_kill' });
-  steps.push(`Kalshi sell ${r.kalshi.side} ${k.fill_count}/${q.n} @${q.kPx}`);
-  if (!(k.fill_count >= q.n - 1e-9)) { return { ok: false, reason: 'Kalshi buyers moved; nothing sold. The lock is unchanged.', steps }; }
-  // Polymarket leg: try the quoted price, then step down while the whole exit still beats what we paid
-  let pmFill = 0, px = q.pPx; const floor = Math.max(0.01, q.pPx - 0.03);
-  while (px >= floor - 1e-9) { const f = await pmSellFok({ slug: r.pm.slug, side: r.pm.side, price: px, qty: q.n }); steps.push(`Polymarket sell ${r.pm.side} ${f.filled}/${q.n} @${px.toFixed(2)} ${f.state || ''}`); if (f.filled >= q.n - 1e-9) { pmFill = f.filled; break; } px = +(px - 0.01).toFixed(2); }
-  if (pmFill < q.n - 1e-9) { r.status = 'UNHEDGED'; r.steps = [...(r.steps || []), ...steps, 'EARLY EXIT: Polymarket leg still held, Kalshi leg sold']; writeLive(A);
-    halt(`Early exit sold the Kalshi leg of ${r.label} but the Polymarket leg did not sell. You hold it alone. Sell or hold it on Polymarket.`); throw new Error('Polymarket leg did not sell. Bot halted; see the Arb tab.'); }
-  const pmNet = q.n * px - q.n * (r.kind === 'future' ? 0.11 : 0.07) * px * (1 - px), kNet = q.n * q.kPx - q.n * 0.07 * q.kPx * (1 - q.kPx), gain = kNet + pmNet - q.cost;
-  r.settled = true; r.settledAt = Date.now(); r.exited = { t: Date.now(), by, kPx: q.kPx, pPx: px, proceeds: +(kNet + pmNet).toFixed(2), gain: +gain.toFixed(2), heldProfit: r.profit };
-  r.profit = +gain.toFixed(2); r.steps = [...(r.steps || []), ...steps]; writeLive(A);
-  return { ok: true, gain: +gain.toFixed(2), was: r.exited.heldProfit, steps };
-}
-// called by the arb bot every few minutes: alert (or, in auto mode, exit) when an open lock can be cashed out early
-const EX_ALERTED = new Map();
-async function earlyExitScan(X, get, notifyStyle) {
-  const mode = X.earlyExit || 'alert'; if (mode === 'off' || halted()) return [];
-  const out = [];
-  for (const r of readLive().filter(x => x.status === 'locked' && !x.settled && x.mode === 'live' && x.kalshi?.ticker && x.pm?.slug)) {
-    let q = null; try { q = await exitQuote(r, get); } catch { continue; }
-    if (!q?.depth || !q.worthIt) continue;
-    out.push({ key: r.key, label: r.label, ...q });
-    if (mode === 'auto') { try { const e = await earlyExit(r.key, { get, by: 'auto' }); if (e.ok && notifyStyle) notifyStyle.send({ who: 'arb', verb: 'CASHED OUT EARLY', what: r.label, priority: 4, tab: 'arb', line1: `Sold both legs: +$${e.gain.toFixed(2)} now (would have been +$${(+e.was).toFixed(2)} at settlement).`, line2: 'Cash is free for new locks.' }); } catch (e) { console.warn('[arb exit]', e.message); } }
-    else if (notifyStyle && Date.now() - (EX_ALERTED.get(r.key) || 0) > 6 * 3600e3) { EX_ALERTED.set(r.key, Date.now());
-      notifyStyle.send({ who: 'arb', verb: 'CASH OUT EARLY?', what: r.label, priority: 3, tab: 'arb', line1: `Selling both legs now pays +$${q.gain.toFixed(2)} (holding pays +$${q.hold.toFixed(2)}) and frees $${q.cost.toFixed(2)}.`, line2: 'Tap Cash out on the Artie tab.' }); }
-  }
-  return out;
-}
-
-module.exports = { exitQuote, earlyExit, earlyExitScan, kReq, kalshiOrder, marketShard, settleLocks, todayNumbers, halt, kalshiShardTransfer, kalshiShardCash, kalshiBalanceDetail, liveTrade, liveSummary, clearHalt, halted, kalshiBalance, kalshiKey, kalshiTestOrder };
+module.exports = { settleLocks, todayNumbers, halt, kalshiShardTransfer, kalshiShardCash, kalshiBalanceDetail, liveTrade, liveSummary, clearHalt, halted, kalshiBalance, kalshiKey, kalshiTestOrder };

@@ -6,7 +6,7 @@ const path = require('path');
 const PAPER = path.join(__dirname, 'data', 'arb-paper.json');
 const num = v => { const n = parseFloat(v && typeof v === 'object' ? v.value : v); return Number.isFinite(n) ? n : null; };
 const kFee = p => 0.07 * p * (1 - p);
-const pmFee = (p, c = 0.07) => c * p * (1 - p);
+const pmFee = (p, c = 0.095) => c * p * (1 - p);
 
 // ---------- ladders: [{p, q}] ascending price for BUYING the named side ----------
 async function kalshiLadder(get, ticker, side) { // side 'yes' | 'no'
@@ -40,7 +40,7 @@ function legsFor(o) {
   const inv = !!o.pm.invert, b = o.best;
   return {
     kalshi: { side: b.yesOn === 'Kalshi' ? 'yes' : 'no', ticker: o.k.ticker },
-    pm: { side: (b.yesOn === 'Polymarket') !== inv ? 'long' : 'short', slug: o.pm.slug, fee: o.pm.fee ?? 0.07 },
+    pm: { side: (b.yesOn === 'Polymarket') !== inv ? 'long' : 'short', slug: o.pm.slug, fee: o.pm.fee ?? 0.095 },
   };
 }
 
@@ -54,8 +54,8 @@ async function paperTrade(get, o, C) {
   const yesL = o.best.yesOn === 'Kalshi' ? kL : pL, noL = o.best.yesOn === 'Kalshi' ? pL : kL;
   const yesFee = o.best.yesOn === 'Kalshi' ? kFee : p => pmFee(p, L.pm.fee), noFee = o.best.yesOn === 'Kalshi' ? p => pmFee(p, L.pm.fee) : kFee;
   const s = size(yesL, noL, { yesFee, noFee, maxPerSideUsd: +C.maxPerSideUsd || 50, minProfit: (+C.minLockCents || 2) / 100 });
-  if (s.n < (+C.minContracts || 5) || s.profit < (+C.minLockUsd || 0.10)) return { skipped: s.n < 1 ? 'no contracts left at a lock price' : `too small: ${s.n} contracts, +$${s.profit.toFixed(2)} (needs 5+ and $0.10+)` };
-  const today = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Chicago' }), log = readPaper();
+  if (s.n < (+C.minContracts || 5) || s.profit < (+C.minLockUsd || 0.10)) return null; // tiny locks die to per-order fee rounding
+  const today = new Date().toISOString().slice(0, 10), log = readPaper();
   const spentToday = log.filter(x => x.day === today).reduce((t, x) => t + x.yCost + x.nCost, 0);
   if (spentToday + s.yCost + s.nCost > (+C.dailyCapUsd || 500)) return { skipped: 'daily cap' };
   recent.set(key, Date.now());
@@ -66,7 +66,7 @@ async function paperTrade(get, o, C) {
   return rec;
 }
 function paperSummary() {
-  const log = readPaper(), today = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Chicago' }), wk = Date.now() - 7 * 864e5;
+  const log = readPaper(), today = new Date().toISOString().slice(0, 10), wk = Date.now() - 7 * 864e5;
   const sum = xs => ({ locks: xs.length, deployed: +xs.reduce((t, x) => t + x.yCost + x.nCost + x.fees, 0).toFixed(2), profit: +xs.reduce((t, x) => t + x.profit, 0).toFixed(2) });
   return { today: sum(log.filter(x => x.day === today)), week: sum(log.filter(x => x.t >= wk)), all: sum(log), recent: log.slice(-15).reverse() };
 }

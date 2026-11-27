@@ -452,7 +452,7 @@ function propEdges(proj, p, props, liveStats, prog, risk = {}) {
       const spreadBA = x.ask != null && x.bid != null ? x.ask - x.bid : 1;
       if (spreadBA > 0.15) continue; // too thin to trust the price
       const pw = side === 'yes' ? model : 1 - model;
-      const fr = x.feeRate ?? 0.07, fee = fr * cost * (1 - cost); // Kalshi props pass 0.07
+      const fee = 0.095 * cost * (1 - cost);
       const ev = (pw - cost - fee) / cost; // expected profit per $1 staked
       const gap = pw - cost - fee;
       const mf = proj?.m?.[STAT_MATCHUP[x.stat]] ?? 1;
@@ -486,7 +486,7 @@ function propEdges(proj, p, props, liveStats, prog, risk = {}) {
       // execution: a limit order 1c inside the spread instead of paying the ask
       const lim = side === 'yes' ? (x.bid != null ? x.bid + 0.01 : null) : (x.ask != null ? 1 - x.ask + 0.01 : null);
       const limit = lim != null && lim < cost - 0.005 ? +lim.toFixed(2) : null;
-      const evLimit = limit ? (pw - limit - fr * limit * (1 - limit)) / limit : null;
+      const evLimit = limit ? (pw - limit - 0.095 * limit * (1 - limit)) / limit : null;
       sides.push({ side, cost, pWin: pw, fee, ev, gap, score: sc, why, extreme, bookAgree: bookEdge != null ? bookEdge > 0 : null, move, h5, h10, n10, n5: Math.min(5, n10), payout: 1 / cost, matchup, role, conf, bookP: bookP == null ? null : side === 'yes' ? bookP : 1 - bookP, bookBooks: bk?.books, bookSharp: bk?.sharp, limit, evLimit });
     }
     for (const sd of sides) sd.score = Math.round(sd.score * riskMult);

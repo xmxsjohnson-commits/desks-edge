@@ -21,10 +21,6 @@ const SUM = require('./summary');
 const AMOS_NTFY = require('./amos-notify');
 const NBA = require('./nba'); // NBA mode: ids prefixed 'nba-'
 const KAL = require('./kalshi'); // read-only Kalshi market data
-const KBET = require('./kalshi-bet');
-const S2 = require('./score2');
-const TAX = require('./taxlog');
-const WK = require('./weekly'); // Monday-morning report to the phone // permanent buy/sell/settlement record for taxes // shadow Score v2 (display + backtest only; never used for bets) // Amos's manual Kalshi bets (preview → place)
 const IDLE = require('./idle');
 const DATA_DIR = path.join(__dirname, 'data');
 fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -79,7 +75,6 @@ function gameMeta(ev, comp) {
   const cs = comp.competitors || [];
   return {
     id: String(ev.id || comp.id), name: ev.name, short: ev.shortName, date: ev.date || comp.date,
-    watch: require('./watch').info(comp, 'nfl', ev.date || comp.date),
     state: st.type?.state || 'pre', detail: st.type?.shortDetail || st.type?.detail || '',
     period: num(st.period), clock: st.displayClock || '0:00',
     t: st.type?.state === 'in' ? elapsed(st.period, st.displayClock) : st.type?.state === 'post' ? null : 0,
@@ -285,7 +280,9 @@ async function pollOdds(g, P) {
     const halted = status === 'MARKET_STATUS_HALTED' || !!(rm.halted || rm.halt);
     const closed = !!rm.closed || status === 'MARKET_STATUS_CLOSED' || resolved || resolving;
     const hidden = !!rm.hidden;
-    tr.marketState[rm.slug] = { closed, hidden, halted, resolved, resolving, status };
+    let resolution = null;
+    try { resolution = PK.parsePmResolution(rm); } catch {}
+    tr.marketState[rm.slug] = { closed, hidden, halted, resolved, resolving, status, outcomePrices: rm.outcomePrices || null, resolution };
   }
   tr.markets = rawMkts.filter(m => {
     if (m.closed || m.hidden) return false;
@@ -298,7 +295,6 @@ async function pollOdds(g, P) {
     if (m.mid == null || !(isGameLine(m) || m.stat)) continue;
     snap[m.slug] = m.mid;
     if (m.kind === 'moneyline') snap[m.slug + '#b'] = +(1 - m.mid).toFixed(4);
-    if (m.stat && m.bid != null && m.ask != null) { snap[m.slug + '|b'] = +(+m.bid).toFixed(3); snap[m.slug + '|a'] = +(+m.ask).toFixed(3); } // real bid/ask (YES terms) for the trade-vs-hold test
   }
   if (Object.keys(snap).length) { tr.odds.push({ t: Date.now(), gt: g.t, p: snap }); if (tr.odds.length > 2500) tr.odds.splice(0, tr.odds.length - 2500); }
   saveTrack(g.id);
@@ -470,7 +466,7 @@ async function gameDetail(id) {
   const players = parseBox(sum);
   const endT = meta.state === 'in' ? meta.t : meta.state === 'post' ? Math.max(3600, ...collectPlays(sum).map(p => p._t)) : 0;
   const series = buildSeries(sum, players, endT);
-  const tr = meta.state === 'post' && loadTrack(id).markets.length ? loadTrack(id) : await pollOdds(meta, P).catch(e => (console.warn('[odds]', e.message), loadTrack(id)));
+  const tr = meta.state === 'post' && loadTrack(id).markets.length && !PK.needsGradeGid(id) ? loadTrack(id) : await pollOdds(meta, P).catch(e => (console.warn('[odds]', e.message), loadTrack(id)));
   attachProps(players, tr.markets, meta);
   const flat = Object.fromEntries(STATKEYS.map(k => [k, [[0, 0], [endT || 0, 0]]]));
   // ---- model layer ----
@@ -573,21 +569,6 @@ async function gameDetail(id) {
         const best = p.props.filter(x => x.best).sort((a, b) => b.best.score - a.best.score)[0] || null; p.score = best?.best?.score ?? null; p.verdict = best?.verdict ?? null; }
     }
   }
-  // Kalshi: same projections and scoring, Kalshi prices and fee. Kept out of `top` so picks, alerts and autobet never see it.
-  let kalshiTop = [];
-  if (meta.state !== 'post') {
-    try {
-      const byName = new Map();
-      for (const m of KAL.props(meta.date, A, H)) { const k = M.norm(m.player); if (!byName.has(k)) byName.set(k, []); byName.get(k).push(m); }
-      const seenK = new Set();
-      kalshiTop = list.flatMap(p => {
-        const mk = byName.get(M.norm(p.name)); if (!mk || !p._risk) return [];
-        mk.sort((a, b) => a.stat.localeCompare(b.stat) || a.line - b.line);
-        return M.propEdges(p._proj, p._np, mk, p.stats, prog, { ...p._risk, moves: {}, book: books?.[B.norm(p.name)] }).filter(x => x.best && x.best.score >= 65)
-          .map(x => ({ market: 'kalshi', ticker: x.ticker, series: x.series, player: p.name, pid: p.id, team: p.team, pos: p.pos, stat: x.stat, line: x.line, label: x.label, slug: x.slug, live: isLive, held: null, mktMedian: x.mktMedian, steps: p.proj?.steps || [], prof: (p.ctx || []).slice(0, 5), cur: p.stats?.[x.stat] ?? 0, opp: M.nflv(p.team) === H ? A : H, implied: mkt.implied?.[M.nflv(p.team)] ?? null, spread: mkt.spread, fav: mkt.fav, gstate: meta.state, ...x.best, model: x.model, mid: x.mid, bid: x.bid, ask: x.ask, verdict: x.verdict, proj: x.proj }));
-      }).sort((a, b) => b.score - a.score).filter(x => { const k = x.pid + x.stat; if (seenK.has(k)) return false; seenK.add(k); return true; }).slice(0, 25);
-    } catch (e) { console.warn('[kalshi top]', e.message); }
-  }
   for (const p of list) { delete p._risk; delete p._proj; delete p._np; delete p._rawProps; }
   // [guard] data-presence flags for autobet: ESPN injury section present, last market-quote time, live box score present
   const injFeed = Array.isArray(sum.injuries), pxAt = tr.odds[tr.odds.length - 1]?.t || null, statsOk = !isLive || (sum.boxscore?.players || []).length > 0;
@@ -595,7 +576,7 @@ async function gameDetail(id) {
   const top = list.flatMap(p => p.props.filter(x => x.best && x.best.score >= 65).map(x => ({ player: p.name, pid: p.id, team: p.team, pos: p.pos, stat: x.stat, line: x.line, label: x.label, slug: x.slug, live: isLive, held: heldMap()[x.slug] || null, mktMedian: x.mktMedian, steps: p.proj?.steps || [], prof: (p.ctx || []).slice(0, 5), cur: p.stats?.[x.stat] ?? 0, opp: M.nflv(p.team) === H ? A : H, implied: mkt.implied?.[M.nflv(p.team)] ?? null, spread: mkt.spread, fav: mkt.fav, gstate: meta.state, injFeed, pxAt, statsOk, ...x.best, model: x.model, mid: x.mid, bid: x.bid, ask: x.ask, verdict: x.verdict, proj: x.proj })))
     .sort((a, b) => b.score - a.score).filter(x => { const k = x.pid + x.stat; if (seen.has(k)) return false; seen.add(k); return true; }).slice(0, 25);
   ctx.books = B.status(); ctx.booksMatched = !!books;
-  return { meta, players: list, ctx, top, kalshiTop, market: { event: tr.event, win: winProb(meta, tr), lines: gameLines(meta, tr), odds: tr.odds.slice(-1500), count: tr.markets.length }, demo: DEMO, updated: Date.now() };
+  return { meta, players: list, ctx, top, market: { event: tr.event, win: winProb(meta, tr), lines: gameLines(meta, tr), odds: tr.odds.slice(-1500), count: tr.markets.length, marketState: tr.marketState || {} }, demo: DEMO, updated: Date.now() };
 }
 const detailCache = new Map();
 function heldMap() { const out = {}; for (const p of lastAccount?.positions || []) if (p.qty > 0) out[p.slug] = { side: p.side, qty: p.qty }; return out; }
@@ -608,35 +589,6 @@ function marketIndex() { // slug -> {market info, game, current model view}
   for (const { v: d } of detailCache.values()) for (const p of d.players) for (const x of p.props) if (idx[x.slug]) Object.assign(idx[x.slug], { player: p.name, pid: p.id, stat: x.stat, line: x.line, model: x.model, best: x.best, verdict: x.verdict, cur: p.stats?.[x.stat] ?? 0, game: `${d.meta.away.abbr} @ ${d.meta.home.abbr}`, state: d.meta.state, detail: d.meta.detail });
   return { ...NBA.marketIndex(), ...idx }; // NFL entries win on any slug clash
 }
-// /api/picks body, built once and cached (prod's graded log is slow or down at times; never make the phone wait on it)
-let PICKS_SWR = { t: 0, v: null, busy: false }, PROD_PICKS = { t: 0, v: null }, FULL_PICKS = { t: 0, v: null };
-async function buildPicks(force) {
-  const account = await accountView(force);
-  const amosSlugs = (account.positions || []).filter(p => p.by === 'Amos').map(p => p.slug);
-  let picksView = null;
-  if (B.config().viewerMode) { const base = String(B.config().garyOrdersUrl || '').replace(/\/api\/gary-orders.*$/, '');
-    if (/^https?:\/\//.test(base) && (force || Date.now() - PROD_PICKS.t > 60e3 || !PROD_PICKS.v)) {
-      try { const r = await fetch(base + '/api/picks', { signal: AbortSignal.timeout(PROD_PICKS.v ? 4000 : 8000) }); if (r.ok) { const j = await r.json(); delete j.account; delete j.limits; delete j.books; delete j.updated; PROD_PICKS = { t: Date.now(), v: { ...j, source: 'prod' } }; PICKS_PROXY = { ok: true, t: Date.now() }; } else PICKS_PROXY = { ok: false, t: Date.now(), error: 'HTTP ' + r.status }; }
-      catch (e) { PICKS_PROXY = { ok: false, t: Date.now(), error: e.message }; PROD_PICKS.t = Date.now(); } }
-    picksView = PROD_PICKS.v ? { ...PROD_PICKS.v, ...(PICKS_PROXY?.ok === false ? { stale: true } : {}) } : null; }
-  const out = { ...(picksView || PK.summary({ excludeSlugs: amosSlugs })), limits: ACC.limits(), books: B.status(), account, updated: Date.now() };
-  if (!FULL_PICKS.v) { try { S2.refit(out.picks || []); } catch {} } // the full log, once fetched, gives the better fit
-  return out;
-}
-async function weeklyLines(withTradeTest) {
-  let picks = FULL_PICKS.v; if (!picks) { try { const base = String(B.config().garyOrdersUrl || '').replace(/\/api\/gary-orders.*$/, ''); const r = await fetch(base + '/api/picks?limit=all', { signal: AbortSignal.timeout(15000) }); if (r.ok) { const j = await r.json(); picks = j.picks || []; FULL_PICKS = { t: Date.now(), v: picks }; } } catch {} }
-  picks = picks || (PICKS_SWR.v && PICKS_SWR.v.picks) || [];
-  const nfl = picks.filter(p => p.sport ? p.sport === 'nfl' : !/nba/.test(String(p.slug || ''))), v = PICKS_SWR.v || await buildPicks(false).catch(() => null);
-  return WK.build({ picks, account: (v && v.account) || {}, s2: { backtest: S2.backtest(nfl) }, withTradeTest });
-}
-async function weeklySend() { const lines = await weeklyLines(true);
-  await require('./notify-style').send({ who: 'amos', verb: 'WEEKLY REPORT', what: new Date().toLocaleDateString('en-US', { timeZone: 'America/Chicago', month: 'short', day: 'numeric' }), priority: 3, tab: 'results', line1: lines.join('\n') });
-  WK.markSent(lines); return lines; }
-setInterval(() => { if (WK.due()) weeklySend().catch(e => console.warn('[weekly]', e.message)); }, 10 * 60e3);
-async function taxSync() { const v = PICKS_SWR.v || await buildPicks(false).catch(() => null); return TAX.sync({ pmTrades: (v && v.account && v.account.trades) || [], owner: slug => { try { return OWNER.isArbSlug(slug) ? 'Artie' : null; } catch { return null; } } }); }
-setInterval(() => taxSync().catch(e => console.warn('[taxlog]', e.message)), 30 * 60e3); setTimeout(() => taxSync().catch(() => {}), 20e3);
-setTimeout(() => buildPicks(false).then(v => { PICKS_SWR = { t: Date.now(), v }; }).catch(() => {}), 4000); // warm it at startup so the first page load is instant
-setInterval(() => { if (PICKS_SWR.busy) return; PICKS_SWR.busy = true; buildPicks(false).then(v => { PICKS_SWR = { t: Date.now(), v }; }).catch(() => {}).finally(() => { PICKS_SWR.busy = false; }); }, 90e3); // keep it fresh (and the watchdog's prod-link check honest) even when no one has the board open
 async function accountView(force) {
   const a = await ACC.snapshot(force); if (!a.connected || a.error) return a; lastAccount = a;
   const idx = marketIndex();
@@ -705,18 +657,8 @@ async function exitGate(o) {
   if (avail.side !== o.side) throw new Error(`Exit side ${o.side} does not match the held side ${avail.side || 'none'}.`);
   if (!(+o.qty >= 0.01) || +o.qty > (avail.available + 1e-9)) throw new Error(`Exit qty ${o.qty} exceeds qtyAvailable ${avail.available}.`);
 }
-// one player = one bet: count your open Polymarket positions + Kalshi bets (last 36 h) on the same player
-const MAX_PER_PLAYER = 2;
-function playerBets(player) {
-  if (!player) return 0; const key = String(player).toLowerCase();
-  const pm = ((PICKS_SWR.v && PICKS_SWR.v.account && PICKS_SWR.v.account.positions) || []).filter(p => p.qty > 0 && (p.by || 'Amos') === 'Amos' && String(p.player || '').toLowerCase() === key).length;
-  let k = 0; try { k = KBET.recent(60).filter(b => b.filled > 0 && Date.now() - b.t < 36 * 3600e3 && String(b.player || '').toLowerCase() === key).length; } catch {}
-  return pm + k;
-}
-async function orderGate(o) {
+async function orderGate(o, opts) {
   if (ACC.isSell(o)) return exitGate(o);
-  if (B.config().paused) throw new Error('Everything is paused (master pause). Selling and cancelling still work. Unpause in Settings to buy.');
-  { const pl = marketIndex()[o.slug]?.player; const n = playerBets(pl); if (pl && n >= MAX_PER_PLAYER) throw new Error(`Max ${MAX_PER_PLAYER} open bets per player: you already hold ${n} on ${pl}. Stacking bets on one player is really one big bet.`); }
   const L = ACC.limits();
   let m = marketIndex()[o.slug];
   if (!m?.gid) throw new Error('Unknown market: open its game on the board first.');
@@ -736,7 +678,16 @@ async function orderGate(o) {
     const pl = d.players.find(p => p.props.some(x => x.slug === o.slug));
     if (pl?.frozen) throw new Error(`${pl.name} is flagged injured in this game: frozen.`);
   }
-  const min = isLive ? (L.liveMinScore || 90) : L.minScore;
+  const bot = !!(opts && opts.bot);
+  let min;
+  if (bot) {
+    // Gary autobet only: autobet.minScore, pre-game and live, no upper cap. Amos's minScore/liveMinScore unchanged.
+    const ab = (B.config().autobet || {}).minScore;
+    if (ab == null || ab === '' || !Number.isFinite(+ab)) throw new Error('Blocked: autobet.minScore missing or not a number.');
+    min = +ab;
+  } else {
+    min = isLive ? (L.liveMinScore || 90) : L.minScore;
+  }
   const b = m?.best;
   // price band: outside minPrice..maxPrice only if the sportsbooks agree
   const px = +o.price;
@@ -747,12 +698,12 @@ async function orderGate(o) {
   if ((px < L.minPrice || px > L.maxPrice) && !(b && b.side === o.side && b.bookAgree === true)) throw new Error(`Blocked by your rule: price ${Math.round(px * 100)}¢ is outside ${Math.round(L.minPrice * 100)}–${Math.round(L.maxPrice * 100)}¢ and the sportsbooks haven't confirmed it.`);
   if (min && (!b || b.side !== o.side || (b.score ?? 0) < min)) throw new Error(`Blocked by your rule: ${isLive ? 'live' : 'pre-game'} plays need ${min}+ (this side scores ${b && b.side === o.side ? b.score : 0}).`);
 }
-async function slateTop(field = 'top') {
+async function slateTop() {
   const { games } = await P.scoreboard();
   const live = games.filter(g => g.state !== 'post' && tracked.get(g.id)?.markets?.length);
   const res = await pool(live, 3, g => gameDetailCached(g.id));
   const held = heldMap();
-  return res.filter(Boolean).flatMap(d => (d[field] || []).map(t => ({ market: 'polymarket', ...t, held: held[t.slug] || null, game: d.meta.short || `${d.meta.away.abbr} @ ${d.meta.home.abbr}`, gid: d.meta.id, state: d.meta.state }))).sort((a, b) => b.score - a.score).slice(0, 30);
+  return res.filter(Boolean).flatMap(d => d.top.map(t => ({ ...t, held: held[t.slug] || null, game: d.meta.short || `${d.meta.away.abbr} @ ${d.meta.home.abbr}`, gid: d.meta.id, state: d.meta.state }))).sort((a, b) => b.score - a.score).slice(0, 30);
 }
 
 async function slate(dates) {
@@ -771,7 +722,6 @@ async function notify(p) {
   try { await fetch(`https://ntfy.sh/${topic}`, { method: 'POST', body: `Bet ${p.side.toUpperCase()}: ${p.player} ${p.line}+ ${label} at ${Math.round(p.entry * 100)}¢\nModel ${Math.round(p.pWin * 100)}% vs market ${Math.round(p.entry * 100)}% · Score ${p.score} Strong\n${p.game}`,
     headers: { Title: 'WORTH BUYING - not bet yet', Tags: 'eyes', Priority: '4', Click: `http://localhost:${PORT}` } }); } catch (e) { console.warn('[ntfy]', e.message); }
 }
-let PICKS_PROXY = null; // last result of the viewer's proxy to prod's graded picks
 let arbChild = null, arbStopping = false; const arbProc = { starts: 0, lastExit: null, pid: null };
 function startArbBot() {
   if (B.config().arb?.enabled === false || arbChild) return;
@@ -795,11 +745,11 @@ let lastPicks = 0;
 async function pickLoop(games) {
   if (Date.now() - lastPicks < 55000) return; lastPicks = Date.now();
   accountView().catch(() => {});
-  const open = new Set(PK.summary().picks.filter(p => p.result == null).map(p => p.gid));
-  if (B.config().viewerMode) return; // viewing copy: no pick logging or grading here; Results shows the logger's (prod) graded log
+  if (B.config().viewerMode) return; // viewing copy: no pick logging, no auto-cancels (another copy is the logger)
+  const open = new Set(PK.pendingGids());
   const want = games.filter(g => g.state === 'in' || (g.state === 'pre' && new Date(g.date) - Date.now() < 6 * 3600e3) || (g.state === 'post' && open.has(g.id)));
   const frozenSlugs = new Set();
-  for (const g of want) { try { const d = await gameDetailCached(g.id); PK.record(d, notify); for (const p of d.players) if (p.frozen) for (const x of p.props) frozenSlugs.add(x.slug); } catch (e) { console.warn('[picks]', g.short, e.message); } }
+  for (const g of want) { try { const d = await gameDetailCached(g.id); await PK.record(d, notify); for (const p of d.players) if (p.frozen) for (const x of p.props) frozenSlugs.add(x.slug); } catch (e) { console.warn('[picks]', g.short, e.message); } }
   if (frozenSlugs.size && ACC.creds().keyId) { try { for (const o of await ACC.openOrders()) if (frozenSlugs.has(o.marketSlug)) { await ACC.cancelOrder(o.id, o.marketSlug); console.log('[order] cancelled (player frozen)', o.marketSlug); } } catch (e) { console.warn('[cancel]', e.message); } }
   if (ACC.creds().keyId) { ACC.reconcileSpend().then(r => { if (r && r.length) console.log('[spend] credited', r.length, 'order(s)'); }).catch(e => console.warn('[spend]', e.message)); ACC.reconcileExits().then(r => { if (r && r.length) console.log('[exit] reconciled', r.length, 'order(s)'); }).catch(e => console.warn('[exit]', e.message)); }
 }
@@ -841,7 +791,7 @@ async function recorder() {
 // ---- Remote betting (Amos's iPad/iPhone over Tailscale serve). Off unless config.remoteEnabled. ----
 // A request is remote if it came through a proxy (Tailscale serve adds these headers) or isn't addressed to localhost.
 // Remote POSTs: only preview/place/cancel, only for config.remoteLogin (Tailscale-User-Login, set by serve), only with the PIN.
-const REMOTE_PATHS = new Set(['/api/order/preview', '/api/order/place', '/api/order/cancel', '/api/kalshi/preview', '/api/kalshi/place', '/api/arb/mode', '/api/arb/clear-halt', '/api/arb/exit', '/api/pause', '/api/arb/pair']); // Mac: arb mode switch from the phone (caps + keys stay Mac-only)
+const REMOTE_PATHS = new Set(['/api/order/preview', '/api/order/place', '/api/order/cancel']);
 const PIN_LOCK = { fails: 0, until: 0 };
 function isRemoteReq(req) {
   const h = req.headers;
@@ -866,10 +816,42 @@ function remoteDenied(req, u) {
   if (!pinOk(h['x-edge-pin'])) { if (++PIN_LOCK.fails >= 5) { PIN_LOCK.fails = 0; PIN_LOCK.until = Date.now() + 15 * 60000; } return [401, 'PIN required']; }
   PIN_LOCK.fails = 0; return null;
 }
+// /api/autobet-status: autobet's last completed PASS (from its log) for the Mac's GARY QUIET check. GET only, read-only.
+function autobetStatus() {
+  const ROOT = path.join(__dirname, '..'), out = { lastPassAt: null, mode: 'active' };
+  try {
+    const fd = fs.openSync(path.join(ROOT, 'autobet.log'), 'r'), size = fs.fstatSync(fd).size, n = Math.min(size, 512 * 1024), buf = Buffer.alloc(n);
+    fs.readSync(fd, buf, 0, n, size - n); fs.closeSync(fd);
+    const lines = buf.toString('utf8').split('\n'), when = l => { const m = /^(\d\d)\/(\d\d)\/(\d{4}) (\d\d):(\d\d):(\d\d) (CST|CDT)/.exec(l); return m ? Date.parse(`${m[3]}-${m[1]}-${m[2]}T${m[4] === '24' ? '00' : m[4]}:${m[5]}:${m[6]}${m[7] === 'CDT' ? '-05:00' : '-06:00'}`) : null; };
+    let lastIdle = 0, lastRun = 0;
+    for (const l of lines) { const t = when(l); if (!t) continue; if (l.includes(' PASS end')) out.lastPassAt = t; if (/ IDLE until /.test(l)) lastIdle = t; if (/ (PASS start|RESUME )/.test(l)) lastRun = t; }
+    if (lastIdle && lastIdle >= lastRun) out.mode = 'idle';
+  } catch (e) { out.error = 'autobet.log unreadable'; }
+  try { if (JSON.parse(fs.readFileSync(path.join(ROOT, 'autobet-halt.json'), 'utf8')).halted) out.mode = 'halted'; } catch {}
+  try { const st = JSON.parse(fs.readFileSync(path.join(__dirname, 'data', 'stop-gary.json'), 'utf8')); if (st.day === new Date().toLocaleDateString('en-CA', { timeZone: 'America/Chicago' })) out.mode = 'halted'; } catch {}
+  return out;
+}
+
+// Full pick log for GET /api/picks?limit=all (default path stays the last 300 from PK.summary).
+function readPicksFile(file) {
+  try { const a = JSON.parse(fs.readFileSync(file, 'utf8')); return Array.isArray(a) ? a : []; }
+  catch { return []; }
+}
+function picksLog(opts) {
+  const sport = String((opts && opts.sport) || '').trim().toLowerCase();
+  const exclude = new Set((opts && opts.excludeSlugs) || []);
+  const tag = (row, sp) => {
+    const p = { ...row, sport: sp };
+    for (const k of ['pWin', 'entry', 'stat', 'side', 'live', 't', 'result', 'profit']) if (!(k in p)) p[k] = null;
+    return exclude.has(p.slug) ? { ...p, amosManual: true } : p;
+  };
+  const nfl = (sport && sport !== 'nfl') ? [] : readPicksFile(path.join(DATA_DIR, 'picks.json')).map(p => tag(p, 'nfl'));
+  const nba = (sport && sport !== 'nba') ? [] : readPicksFile(path.join(DATA_DIR, 'nba-picks.json')).map(p => tag(p, 'nba'));
+  return nfl.concat(nba).sort((a, b) => (+b.t || 0) - (+a.t || 0));
+}
 const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x');
-  const send = (code, body, type = 'application/json') => { const txt = typeof body === 'string' ? body : JSON.stringify(body), gz = txt.length > 1400 && /\bgzip\b/.test(String(req.headers['accept-encoding'] || ''));
-    res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store', ...(gz ? { 'content-encoding': 'gzip', vary: 'accept-encoding' } : {}) }); res.end(gz ? require('zlib').gzipSync(txt, { level: 6 }) : txt); };
+  const send = (code, body, type = 'application/json') => { res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store' }); res.end(typeof body === 'string' ? body : JSON.stringify(body)); };
   try {
     // state-changing calls: only from the board's own page on this computer (custom header blocks cross-site requests)
     if (req.method === 'POST' && isRemoteReq(req)) {
@@ -880,8 +862,6 @@ const server = http.createServer(async (req, res) => {
       const origin = req.headers.origin; const okOrigin = !origin || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
       if (!okHost || !okOrigin || req.headers['x-edge-board'] !== '1') return send(403, { error: 'Only the board on this computer can do that' });
     }
-    if (u.pathname === '/lovelo-black.otf') { const f = path.join(__dirname, 'lovelo-black.otf'); if (!fs.existsSync(f)) return send(404, { error: 'not found' }); res.writeHead(200, { 'content-type': 'font/otf', 'cache-control': 'max-age=2592000' }); return res.end(fs.readFileSync(f)); } // brand font (Fontfabric free license: web @font-face allowed)
-    if (['/icon.png', '/icon-512.png', '/manifest.webmanifest'].includes(u.pathname)) { const f = path.join(__dirname, u.pathname.slice(1)); if (!fs.existsSync(f)) return send(404, { error: 'not found' }); res.writeHead(200, { 'content-type': u.pathname.endsWith('.png') ? 'image/png' : 'application/manifest+json', 'cache-control': 'max-age=86400' }); return res.end(fs.readFileSync(f)); } // home-screen app icon
     if (u.pathname === '/' || u.pathname === '/index.html') return send(200, fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8'), 'text/html; charset=utf-8');
     if (u.pathname === '/api/games') return send(200, u.searchParams.get('sport') === 'nba' ? await NBA.scoreboard(u.searchParams.get('dates')) : await slate(u.searchParams.get('dates')));
     if (u.pathname === '/api/nba/picks') return send(200, NBA.pickSummary());
@@ -889,23 +869,16 @@ const server = http.createServer(async (req, res) => {
     if (u.pathname === '/api/kalshi/raw') { const p = String(u.searchParams.get('p') || ''); if (!/^\/(events|markets|series)(\/|\?|$)/.test(p)) return send(400, { error: 'bad path' }); try { return send(200, await KAL.kget(p)); } catch (e) { return send(502, { error: e.message }); } }
     const m = u.pathname.match(/^\/api\/game\/([\w-]+)$/);
     if (m) return send(200, await gameDetailCached(m[1]));
-    if (u.pathname === '/api/score2') { // test on prod's FULL graded log when it offers ?limit=all (cached 10 min); else the 300 the board already has
-      let picks = null, src = 'recent 300';
-      if (B.config().viewerMode) { const base = String(B.config().garyOrdersUrl || '').replace(/\/api\/gary-orders.*$/, '');
-        if (FULL_PICKS.v && Date.now() - FULL_PICKS.t < 10 * 60e3 && !u.searchParams.has('fresh')) { picks = FULL_PICKS.v; src = 'full log'; }
-        else if (/^https?:\/\//.test(base)) { try { const r = await fetch(base + '/api/picks?limit=all', { signal: AbortSignal.timeout(15000) }); if (r.ok) { const j = await r.json(); const arr = Array.isArray(j) ? j : (j.picks || j.all || []); if (arr.length > 300) { FULL_PICKS = { t: Date.now(), v: arr }; picks = arr; src = 'full log'; try { fs.writeFileSync(path.join(DATA_DIR, 'full-picks.json'), JSON.stringify(arr)); } catch {} } else src = `recent 300 (full log returned ${arr.length}; keys ${Object.keys(j).slice(0, 8).join(',')})`; } else src = `recent 300 (full log HTTP ${r.status})`; } catch (e) { src = `recent 300 (full log: ${e.message})`; } } }
-      if (!picks) { const v = PICKS_SWR.v || await buildPicks(false).catch(() => null); picks = (v && v.picks) || []; }
-      const sp = u.searchParams.get('sport') === 'nba' ? 'nba' : 'nfl', isNba = p => p.sport ? p.sport === 'nba' : /nba/.test(String(p.slug || p.gid || ''));
-      const nfl = picks.filter(p => !isNba(p)), mine = sp === 'nba' ? picks.filter(isNba) : nfl;
-      try { if (src === 'full log') S2.refit(nfl); } catch {} // the live v2 fit is NFL's; the NBA view is a test only
-      return send(200, { sport: sp, fit: S2.fit(), offStats: S2.OFF_STATS, minPrice: S2.MIN_PRICE, source: src, count: mine.length, backtest: S2.backtest(mine) }); }
-    if (u.pathname === '/api/top') { const sp = u.searchParams.get('sport') === 'nba' ? 'nba' : 'nfl', s2 = xs => sp === 'nba' ? xs : xs.map(t => ({ ...t, ...S2.score(t) }));
-      return send(200, { sport: sp, top: s2(sp === 'nba' ? await NBA.top() : await slateTop()), kalshi: sp === 'nba' ? [] : s2(await slateTop('kalshiTop')), kalshiStatus: KAL.status, updated: Date.now(), books: B.status() }); }
-    if (u.pathname === '/api/top-old') return send(200, { sport: u.searchParams.get('sport') === 'nba' ? 'nba' : 'nfl', top: u.searchParams.get('sport') === 'nba' ? await NBA.top() : await slateTop(), kalshi: u.searchParams.get('sport') === 'nba' ? [] : await slateTop('kalshiTop'), kalshiStatus: KAL.status, updated: Date.now(), books: B.status() });
+    if (u.pathname === '/api/top') return send(200, { sport: u.searchParams.get('sport') === 'nba' ? 'nba' : 'nfl', top: u.searchParams.get('sport') === 'nba' ? await NBA.top() : await slateTop(), updated: Date.now(), books: B.status() });
     if (u.pathname === '/api/picks') {
-      const force = u.searchParams.has('refresh'), age = Date.now() - PICKS_SWR.t;
-      if (!force && PICKS_SWR.v && age < 5 * 60e3) { if (age > 20e3 && !PICKS_SWR.busy) { PICKS_SWR.busy = true; buildPicks(false).then(v => { PICKS_SWR = { t: Date.now(), v }; }).catch(() => {}).finally(() => { PICKS_SWR.busy = false; }); } return send(200, PICKS_SWR.v); }
-      const v = await buildPicks(force); PICKS_SWR = { t: Date.now(), v }; return send(200, v);
+      const account = await accountView(u.searchParams.has('refresh'));
+      const amosSlugs = (account.positions || []).filter(p => p.by === 'Amos').map(p => p.slug);
+      const out = { ...PK.summary({ excludeSlugs: amosSlugs }), limits: ACC.limits(), books: B.status(), account, updated: Date.now() };
+      if (String(u.searchParams.get('limit') || '').toLowerCase() === 'all') {
+        const sport = String(u.searchParams.get('sport') || '').trim().toLowerCase();
+        out.picks = picksLog({ sport: sport === 'nba' || sport === 'nfl' ? sport : '', excludeSlugs: amosSlugs });
+      }
+      return send(200, out);
     }
     if (u.pathname === '/api/config' && req.method === 'POST') {
       let body = ''; for await (const ch of req) body += ch; const j = JSON.parse(body || '{}');
@@ -921,33 +894,13 @@ const server = http.createServer(async (req, res) => {
       B.saveConfig(patch); detailCache.clear(); return send(200, B.status());
     }
     const readBody = async () => { let body = ''; for await (const ch of req) body += ch; return JSON.parse(body || '{}'); };
-    if (u.pathname === '/api/order/preview' && req.method === 'POST') { try { return send(200, await ACC.previewOrder(await readBody(), orderGate)); } catch (e) { return send(400, { error: e.message }); } }
+    if (u.pathname === '/api/order/preview' && req.method === 'POST') { try { const bot = String(req.headers['x-edge-bot'] || '') === 'gary'; return send(200, await ACC.previewOrder(await readBody(), (o) => orderGate(o, { bot }))); } catch (e) { return send(400, { error: e.message }); } }
     if (u.pathname === '/api/limits') return send(200, ACC.limits());
-    if (u.pathname === '/api/weekly') { if (u.searchParams.has('send') && !isRemoteReq(req)) return send(200, { sent: true, lines: await weeklySend() }); return send(200, { preview: true, lines: await weeklyLines(false), last: WK.last() }); }
-    if (u.pathname === '/api/taxlog') { const r = await taxSync().catch(e => ({ error: e.message })); return send(200, { ...r, rows: TAX.count() }); }
-    if (u.pathname === '/api/taxlog.csv') { await taxSync().catch(() => {}); res.writeHead(200, { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': `attachment; filename="desks-edge-tax-log-${new Date().toISOString().slice(0, 10)}.csv"`, 'cache-control': 'no-store' }); return res.end(TAX.csv()); }
-    // ---- master pause: one switch stops every new buy (yours, Artie's, posted orders; Gary reads it too). Sells, cash-outs and exits keep working. ----
-    if (u.pathname === '/api/pause' && req.method === 'GET') { const c = B.config(); return send(200, { paused: !!c.paused, at: c.pausedAt || null, by: c.pausedBy || null }); }
-    if (u.pathname === '/api/pause' && req.method === 'POST') { const j = await readBody(), on = !!j.paused, by = isRemoteReq(req) ? 'phone' : 'Mac';
-      B.saveConfig({ paused: on, pausedAt: Date.now(), pausedBy: by }); console.log('[pause]', on ? 'PAUSED' : 'resumed', by);
-      let cancelled = 0; if (on) { const L = readMaker(); for (const o of L) { try { await ACC.cancelOrder(o.id, o.slug); cancelled++; } catch {} } if (L.length) fs.writeFileSync(MAKER, '[]'); }
-      require('./notify-style').send({ who: 'amos', verb: on ? 'ALL BUYING PAUSED' : 'BUYING RESUMED', what: on ? 'master pause on' : 'master pause off', priority: on ? 5 : 4, tab: 'settings',
-        line1: on ? `No new buys: you, Artie${cancelled ? `, ${cancelled} posted order(s) cancelled` : ''}. Gary stops when he next checks. Sells and cash-outs still work.` : 'You and Artie can buy again. Gary resumes on his next check.', line2: `From your ${by}.` }).catch(() => {});
-      return send(200, { paused: on, cancelled }); }
-    if (u.pathname === '/api/pm/order' && !isRemoteReq(req)) { try { return send(200, await ACC.fetchOrder(String(u.searchParams.get('id') || ''))); } catch (e) { return send(400, { error: e.message }); } } // read-only, Mac only: fee check
-    // ---- Amos's manual Kalshi bets (Top plays → Kalshi card). Same limits as Polymarket; daily cap + budget shared across both. ----
-    if (u.pathname === '/api/kalshi/balance') return send(200, await KBET.balance());
-    if (u.pathname === '/api/kalshi/bets') return send(200, { bets: KBET.recent(30), spent: KBET.spent() });
-    if (u.pathname === '/api/kalshi/preview' && req.method === 'POST' && B.config().paused) return send(400, { error: 'Everything is paused (master pause). Unpause in Settings to buy.' });
-    if (u.pathname === '/api/kalshi/preview' && req.method === 'POST') { try { { const jb = await readBody(); req._kb = jb; } const pl = (await gameDetailCached(req._kb.gid).catch(() => null))?.kalshiTop?.find(x => x.ticker === req._kb.ticker)?.player; if (pl && playerBets(pl) >= MAX_PER_PLAYER) return send(400, { error: `Max ${MAX_PER_PLAYER} open bets per player: you already hold ${playerBets(pl)} on ${pl}.` }); } catch {}
-      try { const L0 = () => ACC.limits(); return send(200, await KBET.preview(req._kb || await readBody(), { gameDetail: gameDetailCached, limits: L0, pmSpent: () => { const l = ACC.limits(); return { today: +l.spentToday || 0, total: +l.spentTotal || 0 }; } })); } catch (e) { return send(400, { error: e.message }); } }
-    if (u.pathname === '/api/kalshi/place' && req.method === 'POST') { try { const j = await readBody(); const r = await KBET.place(j.token, { remote: isRemoteReq(req) }); console.log('[kalshi bet]', r.filled + '/' + r.asked, r.avg, r.orderId || ''); return send(200, r); } catch (e) { return send(400, { error: e.message }); } }
     if (u.pathname === '/api/order/place' && req.method === 'POST') {
       try {
         const j = await readBody();
         const r = await ACC.placeOrder(j.token);
         if (!r.exit) logBetContext(r, isRemoteReq(req));
-        if (!r.exit) noteMaker(r);
         console.log(r.exit ? '[exit] placed' : '[order] placed', r.params.marketSlug, r.params.intent, r.params.price.value, r.params.quantity, r.id || '');
         send(200, r);
         // Fire-and-forget Amos (board UI) buy alert. Must never block or fail the order response.
@@ -965,13 +918,9 @@ const server = http.createServer(async (req, res) => {
       if (j.mode === 'live') { if (!(x.maxPerSideUsd > 0 && x.dailyCapUsd > 0 && x.maxOpenUsd > 0)) return send(400, { error: 'Caps are not set. Set them at the Mac first.' }); try { require('./arb-live').kalshiKey(); } catch (e) { return send(400, { error: e.message }); } }
       x.mode = j.mode; a.exec = x; B.saveConfig({ arb: a }); console.log('[arb] mode ->', j.mode, isRemoteReq(req) ? '(remote)' : '(Mac)'); return send(200, { ok: true, exec: x });
     }
-    if (u.pathname === '/api/arb/exit' && req.method === 'POST') { // Amos taps "Cash out" on a lock (phone needs the PIN)
-      const exLog = x => { try { const f = path.join(DATA_DIR, 'arb-exit-log.json'); let L = []; try { L = JSON.parse(fs.readFileSync(f, 'utf8')); } catch {} L.push({ t: Date.now(), ...x }); fs.writeFileSync(f, JSON.stringify(L.slice(-200), null, 1)); } catch {} };
-      let j = {}; try { j = await readBody(); const r = await require('./arb-live').earlyExit(String(j.key || ''), { by: 'Amos' }); exLog({ key: j.key, remote: isRemoteReq(req), result: r }); return send(r.ok ? 200 : 409, r.ok ? r : { error: r.reason, steps: r.steps }); } catch (e) { exLog({ key: j.key, remote: isRemoteReq(req), error: e.message, stack: String(e.stack || '').split('\n').slice(0, 3).join(' | ') }); return send(400, { error: e.message }); } }
     if (u.pathname === '/api/arb/exec' && req.method === 'POST') { // Amos's live controls (Mac only: remote POSTs to this path are refused above)
       const j = await readBody(), a = { ...(B.config().arb || {}) }, x = { ...(a.exec || {}) };
       if (['off', 'paper', 'live'].includes(j.mode)) x.mode = j.mode;
-      if (['off', 'alert', 'auto'].includes(j.earlyExit)) x.earlyExit = j.earlyExit; // cash locks out early: off / ask me / automatic
       for (const k of ['maxPerSideUsd', 'dailyCapUsd', 'maxOpenUsd']) if (j[k] != null && j[k] !== '') x[k] = Math.max(0, Math.min(5000, +j[k] || 0));
       if (j.minLockCents != null && j.minLockCents !== '') a.minLockCents = Math.max(0.5, Math.min(20, +j.minLockCents || 2));
       if (typeof j.kalshiKeyId === 'string' && j.kalshiKeyId.trim()) a.kalshiKeyId = j.kalshiKeyId.trim();
@@ -987,18 +936,8 @@ const server = http.createServer(async (req, res) => {
       if (x.mode === 'live') { try { require('./arb-live').kalshiKey(); } catch (e) { return send(400, { error: e.message }); } }
       a.exec = x; B.saveConfig({ arb: a }); console.log('[arb] exec settings', JSON.stringify(x)); return send(200, { ok: true, exec: x });
     }
-    if (u.pathname === '/api/arb/kalshi-test-order' && req.method === 'POST') { // Mac only: proves the Kalshi order format with an order that cannot fill
-      try { const KL = require('./kalshi'); const ms = (await KL.kget('/markets?series_ticker=KXNBAGAME&status=open&limit=50')).markets || [];
-        const m = ms.find(x => +x.yes_ask_dollars >= 0.10 && +x.yes_bid_dollars >= 0.05); if (!m) return send(200, { ok: false, error: 'no suitable market open right now' });
-        const r = await require('./arb-live').kalshiTestOrder(m.ticker); return send(200, { ...r, ticker: m.ticker, note: r.filled ? 'filled (unexpected)' : 'accepted and killed: format works, nothing bought' }); }
-      catch (e) { return send(200, { ok: false, error: e.message }); } }
-    if (u.pathname === '/api/arb/kalshi-transfer' && req.method === 'POST') { // Mac only (not in REMOTE_PATHS): Amos moves his own Kalshi cash between engines
-      const j = await readBody(); const amt = +j.amount, from = +j.from, to = +j.to;
-      if (!(amt > 0 && amt <= 5000) || ![0, 1, 2, 3].includes(from) || ![0, 1, 2, 3].includes(to) || from === to) return send(400, { error: 'bad amount or shard' });
-      try { const r = await require('./arb-live').kalshiShardTransfer(amt, from, to); console.log(`[arb] Kalshi transfer $${amt} shard ${from} -> ${to}`, r.transfer_id); return send(200, { ok: true, transferId: r.transfer_id }); }
-      catch (e) { return send(200, { ok: false, error: e.message }); } }
     if (u.pathname === '/api/arb/clear-halt' && req.method === 'POST') { require('./arb-live').clearHalt(); return send(200, { ok: true }); }
-    if (u.pathname === '/api/arb/kalshi-check' && req.method === 'POST') { try { const L = require('./arb-live'); let detail = null; try { detail = await L.kalshiBalanceDetail(); } catch (e) { detail = { error: e.message }; } return send(200, { ok: true, balance: await L.kalshiBalance(), detail }); } catch (e) { return send(200, { ok: false, error: e.message }); } }
+    if (u.pathname === '/api/arb/kalshi-check' && req.method === 'POST') { try { const L = require('./arb-live'); return send(200, { ok: true, balance: await L.kalshiBalance() }); } catch (e) { return send(200, { ok: false, error: e.message }); } }
     if (u.pathname === '/api/arb/pair' && req.method === 'POST') { const j = await readBody(); if (!/^[\w.-]+\|[\w.-]+$/.test(String(j.id || '')) || !['confirm', 'reject', 'clear'].includes(j.verdict)) return send(400, { error: 'bad pair' }); return send(200, require('./arb-futures').setPair(j.id, j.verdict)); }
     if (u.pathname === '/api/remote-config' && req.method === 'POST') { // reachable only from the Mac itself (remote POSTs to this path are refused above)
       const j = await (async () => { let b = ''; for await (const ch of req) b += ch; return JSON.parse(b || '{}'); })(); const patch = {};
@@ -1009,53 +948,25 @@ const server = http.createServer(async (req, res) => {
       if (patch.remoteEnabled && !(patch.remoteLogin || B.config().remoteLogin)) return send(400, { error: 'Enter your Tailscale login first.' });
       B.saveConfig(patch); return send(200, { ok: true });
     }
-    if (u.pathname === '/api/compare') { // logged pick vs the real buy of the same play: did we pay more than the log assumed, and does the real record match the log?
-      const v = PICKS_SWR.v || await buildPicks(false).catch(() => null); const picks = (v && v.picks) || [];
-      const byKey = new Map(); for (const p of picks) { const k = p.slug + '|' + p.side; const cur = byKey.get(k); if (!cur || p.t < cur.t) byKey.set(k, p); }
-      const rd = f => { try { return JSON.parse(fs.readFileSync(path.join(DATA_DIR, f), 'utf8')); } catch { return null; } };
-      const g = rd('gary-orders.json'), garyBuys = ((g && (g.orders || g)) || []).map(x => ({ by: 'Gary', t: +x.time || Date.parse(x.time), slug: x.slug, side: x.side, price: +x.price, qty: +x.qty, score: x.score ?? null }));
-      const amosBuys = (rd('bet-context.json') || []).filter(x => OWNER.ownerOfOrder({ id: x.orderId, slug: x.slug }) !== 'Gary').map(x => ({ by: 'Amos', t: x.t, slug: x.slug, side: x.side, price: +x.price, qty: +x.qty, score: x.score ?? null }));
-      const fee = p => 0.07 * p * (1 - p);
-      // what actually happened on the account, per market: settlement + any early sells; open positions count as filled
-      const acct = v?.account || {}, settle = {}, sold = {}, held = new Set((acct.positions || []).filter(x => x.qty > 0).map(x => x.slug));
-      for (const t of acct.trades || []) { if (t.kind === 'resolution') settle[t.slug] = (settle[t.slug] || 0) + (+t.pnl || 0); else if (t.kind === 'trade') sold[t.slug] = (sold[t.slug] || 0) + (+t.pnl || 0); }
-      const rows = [...garyBuys, ...amosBuys].filter(b => b.slug && b.price > 0).map(b => { const p = byKey.get(b.slug + '|' + b.side);
-        const res = p?.result || null, perDollar = res === 'win' ? (1 - b.price - fee(b.price)) / b.price : res === 'loss' ? -1 : res === 'push' || res === 'void' ? 0 : null;
-        return { ...b, logged: !!p, player: p?.player || null, stat: p?.stat || null, line: p?.line ?? null, game: p?.game || null, live: p ? !!p.live : null, logPrice: p?.entry ?? null, logScore: p?.score ?? null,
-          filled: settle[b.slug] != null || held.has(b.slug) || (sold[b.slug] != null && sold[b.slug] !== 0), realUsd: settle[b.slug] != null || sold[b.slug] != null ? +((settle[b.slug] || 0) + (sold[b.slug] || 0)).toFixed(2) : null, open: held.has(b.slug),
-          slip: p?.entry != null ? +(b.price - p.entry).toFixed(3) : null, delayMin: p?.t ? Math.round((b.t - p.t) / 60000) : null, result: res, realPer1: perDollar, logPer1: p?.profit ?? null }; }).sort((a, b) => b.t - a.t);
-      const agg = xs => { const m = xs.filter(x => x.logged), gr = m.filter(x => x.realPer1 != null && x.logPer1 != null), sl = m.filter(x => x.slip != null);
-        const avg = a => a.length ? a.reduce((s, x) => s + x, 0) / a.length : null;
-        return { buys: xs.length, logged: m.length, offLog: xs.length - m.length, graded: gr.length, avgSlipC: sl.length ? +(avg(sl.map(x => x.slip)) * 100).toFixed(1) : null, worse: sl.length ? Math.round(sl.filter(x => x.slip > 0.005).length / sl.length * 100) : null,
-          medDelay: (() => { const d = m.map(x => x.delayMin).filter(x => x != null).sort((a, b) => a - b); return d.length ? d[Math.floor(d.length / 2)] : null; })(),
-          realRoi: gr.length ? +(avg(gr.map(x => x.realPer1)) * 100).toFixed(1) : null, logRoi: gr.length ? +(avg(gr.map(x => x.logPer1)) * 100).toFixed(1) : null,
-          // the gap: $ the log says these bets made (held to the end, full size) vs $ the account actually booked
-          logUsd: +m.filter(x => x.realPer1 != null).reduce((s, x) => s + x.qty * x.price * x.realPer1, 0).toFixed(2), realUsd: +m.filter(x => x.realUsd != null).reduce((s, x) => s + x.realUsd, 0).toFixed(2),
-          unfilledWins: m.filter(x => x.result === 'win' && !x.filled).length, unfilledLosses: m.filter(x => x.result === 'loss' && !x.filled).length,
-          voidButSettled: m.filter(x => (x.result === 'void' || x.result === 'push') && x.realUsd != null && Math.abs(x.realUsd) > 0.05).length, voidUsd: +m.filter(x => (x.result === 'void' || x.result === 'push') && x.realUsd != null).reduce((s, x) => s + x.realUsd, 0).toFixed(2) }; };
-      const split = by => { const xs = rows.filter(r => r.by === by); return { all: agg(xs), live: agg(xs.filter(r => r.live === true)), pre: agg(xs.filter(r => r.live === false)) }; };
-      return send(200, { source: v?.source || 'local', gary: split('Gary'), amos: split('Amos'), rows: rows.slice(0, 60) });
-    }
     if (u.pathname === '/api/bet-context') { let L = []; try { L = JSON.parse(fs.readFileSync(BETLOG, 'utf8')); } catch {} return send(200, { bets: L.map(x => ({ ...x, by: OWNER.ownerOfOrder({ id: x.orderId, slug: x.slug }) })) }); }
+    if (u.pathname === '/api/health' && req.method === 'GET') return send(200, require('./watchdog').state);
+    if (u.pathname === '/api/autobet-status' && req.method === 'GET') return send(200, autobetStatus());
     if (u.pathname === '/api/gary-orders') return send(200, OWNER.loadGaryOrders());
-    if (u.pathname === '/api/health') { const W = require('./watchdog'); if (u.searchParams.has('now')) await W.once({ account: () => accountView(), garySync: () => GARY_SYNC, picksProxy: () => PICKS_PROXY, gameWindow: () => !!pollState.fast, garyStatus: async () => { const base = String(B.config().garyOrdersUrl || '').replace(/\/api\/gary-orders.*$/, ''); const r = await fetch(base + '/api/autobet-status', { signal: AbortSignal.timeout(6000) }); if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); } }).catch(() => {}); return send(200, W.state); }
     if (u.pathname === '/api/gary-sync') return send(200, GARY_SYNC || { ok: null, note: 'no sync attempted (garyOrdersUrl unset or not run yet)' });
     if (u.pathname === '/api/summary') return send(200, await summaryView(u.searchParams.has('refresh')));
-    if (u.pathname === '/api/test-alert' && req.method === 'POST') { await notify({ player: 'Test alert', stat: 'it works', line: '', side: 'yes', entry: 0.5, pWin: 0.6, score: 99, game: "Desk's Edge" }); return send(200, { ok: true }); }
+    if (u.pathname === '/api/test-alert' && req.method === 'POST') { await notify({ player: 'Test alert', stat: 'it works', line: '', side: 'yes', entry: 0.5, pWin: 0.6, score: 99, game: 'NFL Edge Board' }); return send(200, { ok: true }); }
     send(404, { error: 'not found' });
   } catch (e) { console.error(e); send(502, { error: e.message }); }
 });
-for (const f of ['server.js', 'model.js', 'picks.js', 'books.js', 'account.js', 'summary.js', 'amos-notify.js', 'nba.js', 'idle.js', 'kalshi.js', 'arb-bot.js', 'arb-futures.js', 'arb-exec.js', 'arb-live.js', 'watchdog.js', 'notify-style.js', 'owner.js', 'watch.js', 'kalshi-bet.js', 'score2.js', 'taxlog.js', 'rules.js', 'brackets.js', 'weekly.js']) if (fs.existsSync(path.join(__dirname, f))) fs.watch(path.join(__dirname, f), () => { console.log('\n  Code updated, restarting…'); process.exit(75); });
+for (const f of ['server.js', 'model.js', 'picks.js', 'books.js', 'account.js', 'summary.js', 'amos-notify.js', 'nba.js', 'idle.js', 'kalshi.js', 'arb-bot.js', 'arb-futures.js', 'arb-exec.js', 'arb-live.js', 'watchdog.js', 'notify-style.js', 'owner.js']) if (fs.existsSync(path.join(__dirname, f))) fs.watch(path.join(__dirname, f), () => { console.log('\n  Code updated, restarting…'); process.exit(75); });
 server.listen(PORT, () => {
   B.config();
   M.load().catch(e => console.warn('[model]', e.message));
   console.log(`\n  NFL Live Board ${DEMO ? '(DEMO MODE) ' : ''}→ http://localhost:${PORT}\n`);
   recorder();
   NBA.setHeld(heldMap); NBA.loop().catch(e => console.warn('[nba]', e.message));
-  require('./watchdog').start({ account: () => accountView(), garySync: () => GARY_SYNC, picksProxy: () => PICKS_PROXY, gameWindow: () => !!pollState.fast,
-    garyStatus: async () => { const base = String(B.config().garyOrdersUrl || '').replace(/\/api\/gary-orders.*$/, ''); if (!/^https?:\/\//.test(base)) return null;
-      const r = await fetch(base + '/api/autobet-status', { signal: AbortSignal.timeout(6000) }); if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); } });
   startArbBot();
+  require('./watchdog').start({ account: () => accountView(), garySync: () => null, picksProxy: () => null, gameWindow: () => !!pollState.fast, garyStatus: async () => null });
   if (ACC.creds().keyId) { ACC.reconcileSpend().catch(e => console.warn('[spend]', e.message)); ACC.reconcileExits().catch(e => console.warn('[exit]', e.message)); }
 });
 // Viewer copies (e.g. Amos's Mac): pull Gary's order list from the production board so Gary vs Amos splits stay right.
@@ -1063,23 +974,6 @@ server.listen(PORT, () => {
 // Bet context log: what the board showed at the moment each buy was placed (any device, any owner).
 // Used to find which conditions Amos's winning bets share, so Gary can copy a proven method. Read-only analysis; never affects orders.
 const BETLOG = path.join(DATA_DIR, 'bet-context.json');
-// Pre-game orders posted BELOW the ask rest on the book (maker: no Polymarket fee, better price). If one is still unfilled at
-// kickoff it gets cancelled, because a resting order during a live game mostly fills when the price is moving against you.
-const MAKER = path.join(DATA_DIR, 'maker-orders.json');
-const readMaker = () => { try { return JSON.parse(fs.readFileSync(MAKER, 'utf8')); } catch { return []; } };
-function noteMaker(r) {
-  try { const p = r.params || {}, slug = p.marketSlug, m = marketIndex()[slug] || {}, no = /SHORT/.test(p.intent || ''), wire = +(p.price && p.price.value);
-    const price = no ? 1 - wire : wire, ask = no ? (m.bid != null ? 1 - m.bid : null) : m.ask;
-    if (!r.id || m.state !== 'pre' || ask == null || price >= ask - 0.005) return;
-    const L = readMaker(); L.push({ id: r.id, slug, gid: m.gid || null, t: Date.now(), price: +price.toFixed(2) }); fs.writeFileSync(MAKER, JSON.stringify(L)); console.log('[maker] resting pre-game order', slug, price);
-  } catch (e) { console.warn('[maker]', e.message); }
-}
-async function gameStates() { const st = {}; try { for (const g of (await P.scoreboard()).games || []) st[g.id] = g.state; } catch {} try { for (const g of (await NBA.scoreboard()).games || []) st[g.id] = g.state; } catch {} return st; }
-setInterval(async () => { const L = readMaker(); if (!L.length) return; const keep = [], GS = await gameStates();
-  for (const o of L) { const m = marketIndex()[o.slug] || {}, state = GS[o.gid || m.gid] || m.state;
-    if (state === 'in' || state === 'post' || Date.now() - o.t > 3 * 864e5 || (!(o.gid || m.gid) && Date.now() - o.t > 6 * 3600e3)) { try { await ACC.cancelOrder(o.id, o.slug); console.log('[maker] cancelled at kickoff', o.slug); } catch (e) { /* already filled or gone */ } }
-    else keep.push(o); }
-  if (keep.length !== L.length) fs.writeFileSync(MAKER, JSON.stringify(keep)); }, 60e3);
 function logBetContext(r, remote) {
   try {
     const p = r.params || {}, slug = p.marketSlug, side = /SHORT/.test(p.intent || '') ? 'no' : 'yes';

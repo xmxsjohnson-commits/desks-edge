@@ -35,7 +35,6 @@ const NBA_PROPS = { basketball_player_points: 'KXNBAPTS', basketball_player_rebo
 const NFL_PROPS = { football_player_passing_yards: 'KXNFLPASSYDS', football_player_rushing_yards: 'KXNFLRSHYDS', football_player_receiving_yards: 'KXNFLRECYDS',
   football_player_receptions: 'KXNFLREC', football_player_touchdowns: 'KXNFLANYTD', football_player_passing_touchdowns: 'KXNFLPASSTDS', football_player_passing_completions: 'KXNFLPASSCOMP',
   football_player_passing_attempts: 'KXNFLPASSATT', football_player_rushing_attempts: 'KXNFLRSHATT', football_player_interceptions_thrown: 'KXNFLPASSINT' };
-const SOCCER = new Set(['EPL', 'Champions Lg', 'Europa Lg', 'MLS', 'La Liga', 'Bundesliga', 'Serie A', 'Ligue 1']);
 const LEAGUES = {
   KXNBAGAME: { lg: 'nba', name: 'NBA', props: NBA_PROPS }, KXNFLGAME: { lg: 'nfl', name: 'NFL', props: NFL_PROPS, note: 'NFL ties are possible: check how each side settles a tie.' },
   KXNHLGAME: { lg: 'nhl', name: 'NHL', note: 'Check both count overtime and shootout.' }, KXMLBGAME: { lg: 'mlb', name: 'MLB' }, KXWNBAGAME: { lg: 'wnba', name: 'WNBA' },
@@ -50,7 +49,7 @@ const num = v => { const n = parseFloat(v && typeof v === 'object' ? v.value : v
 const norm = s => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/\b(jr|sr|ii|iii|iv)\b\.?/g, '').replace(/[^a-z]/g, '');
 const lk = l => { const n = +l; return Number.isInteger(n) ? n - 0.5 : +n.toFixed(1); }; // "25+" and 24.5 both mean 25 or more
 const kFee = p => 0.07 * p * (1 - p);              // Kalshi taker, per contract (rounded up per order; small orders pay a bit more)
-const pmFee = (p, c = 0.07) => c * p * (1 - p);   // Polymarket US taker: 0.07 measured on real sports fills (API feeCoefficient says 0.11)
+const pmFee = (p, c = 0.095) => c * p * (1 - p);   // Polymarket US taker, market feeCoefficient
 function parseSuffix(eventTicker) {
   const suf = eventTicker.split('-').slice(1).join('-');
   const m = suf.match(/^(\d\d)([A-Z]{3})(\d\d)(?:\d{4})?([A-Z]+)$/);
@@ -92,7 +91,7 @@ function kQuote(m) {
     ticker: m.ticker, rules: m.rules_primary || '', title: m.title || m.yes_sub_title || '' };
 }
 function pmQuote(m, invert) { // Polymarket quotes are in YES (long side) terms
-  const bb = num(m.bestBidQuote), ba = num(m.bestAskQuote), c = 0.07; // game markets are sports: 0.07 is what Polymarket actually charged on Amos's fills (its feeCoefficient field says 0.11)
+  const bb = num(m.bestBidQuote), ba = num(m.bestAskQuote), c = num(m.feeCoefficient) ?? 0.095;
   const q = { yesAsk: ba, yesBid: bb, noAsk: bb == null ? null : +(1 - bb).toFixed(4), noBid: ba == null ? null : +(1 - ba).toFixed(4), slug: m.slug, fee: c,
     rules: String(m.description || m.question || '').replace(/\s+/g, ' '), title: m.question || m.title || '', invert: !!invert };
   if (!invert) return q;
@@ -150,9 +149,7 @@ async function scanGame(kev, series, L, info, out) {
   } else { // soccer style: one YES/NO market per outcome; match the team code or name, "draw" = TIE
     for (const m of winners) { const tail = m.slug.split('-').pop(); const side = (m.marketSides || []).find(s => s.long);
       let code = tail === 'draw' ? 'TIE' : null;
-      if (!code) { code = kTeams.find(c => c.toLowerCase() === tail) || null;
-        if (!code) { const own = nm(`${side?.team?.name || ''} ${side?.team?.alias || ''} ${side?.team?.abbreviation || ''}`); const hits = own.trim() ? kTeams.filter(c => c !== 'TIE' && nameHit(kOut.get(c)?.title.replace(/ wins?$/i, ''), own)) : [];
-          code = hits.length === 1 ? hits[0] : null; if (!code) out.unmatched.push(`${L.name}: ${kev.title} (${tail}: team unclear, skipped)`); } } // the question names BOTH teams, so it can't decide (Brest market got paired with Paris FC, 11/26)
+      if (!code) code = kTeams.find(c => c.toLowerCase() === tail) || kTeams.find(c => nameHit(kOut.get(c)?.title.replace(/ wins?$/i, ''), nm(`${side?.team?.name || ''} ${side?.description || ''} ${m.question || ''}`))) || null;
       if (code && !pOut.has(code)) pOut.set(code, pmQuote(m, false)); }
   }
   for (const [code, k] of kOut) { const p = pOut.get(code); if (!p) continue;
@@ -192,7 +189,7 @@ async function notify(o) {
 const S = { games: {}, futures: {} };
 const execCfg = () => ({ mode: 'paper', maxPerSideUsd: 50, ...(arbCfg().exec || {}) }); // daily/open caps: Amos sets them on the board
 function save(part, s) { S[part] = s; let paper = null; try { paper = EXEC.paperSummary(); } catch {}
-  const all = { ...S.games, heartbeat: Date.now(), futures: S.futures, exits: S.exits || null, brackets: S.brackets || null, paper, exec: execCfg(), skips: SKIPS.slice(0, 40).map(({ k, ...x }) => x) };
+  const all = { ...S.games, heartbeat: Date.now(), futures: S.futures, paper, exec: execCfg() };
   const tmp = STATE + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(all)); fs.renameSync(tmp, STATE); }
 
 function annualize(o, closes) { // a lock that settles in a year is worth far less than one that settles tonight
@@ -212,30 +209,22 @@ async function alertLocks(opps, gate) {
 }
 // Bot buys only clean locks: no rule warnings (NFL ties / NHL OT), futures only when sure or confirmed by Amos
 const slugHits = new Map();
-const SKIPS = []; // why the bot passed on a lock (shown on the Arb tab)
-function skipped(o, why) { const k = o.label + '|' + why, prev = SKIPS.find(x => x.k === k); if (prev && Date.now() - prev.t < 10 * 60e3) return;
-  SKIPS.unshift({ k, t: Date.now(), label: o.label, game: o.game, why, cents: +(o.best.profit * 100).toFixed(1) }); if (SKIPS.length > 60) SKIPS.length = 60; }
 const slugBusy = s => Date.now() - (slugHits.get(s) || 0) < 30 * 60e3;
 async function autoTrade(opps, gate) {
   const X = { ...arbCfg(), ...execCfg() };
   if (X.mode !== 'paper' && X.mode !== 'live') return;
-  if (cfg().paused) { for (const o of opps) skipped(o, 'everything is paused (master pause)'); return; }
   for (const o of opps) {
-    if (slugBusy(o.pm.slug)) { skipped(o, 'already traded this market in the last 30 min'); continue; }
-    if (o.best.profit < X.minLockCents / 100) { skipped(o, `under ${X.minLockCents}¢ per contract after fees`); continue; }
-    if (o.note && o.kind !== 'future') { skipped(o, 'rule risk: ' + o.note); continue; }
-    if (o.conf === 'check') { skipped(o, 'futures match not confirmed (tap ✓ Same question)'); continue; }
-    if (X.mode === 'live' && o.kind === 'winner' && SOCCER.has(o.league)) { skipped(o, 'soccer games: paper only until the draw-matching fix is verified'); continue; }
-    if (gate && !gate(o)) { skipped(o, 'settles too far out for the %/yr bar'); continue; }
+    if (slugBusy(o.pm.slug)) continue; // one lock per Polymarket market: both team-sides of one game hit the same book
+    if (o.best.profit < X.minLockCents / 100 || o.note && o.kind !== 'future' || o.conf === 'check' || (gate && !gate(o))) continue;
     // Futures go LIVE only on pairs Amos confirmed on the board, and only when both exchanges price them within 10¢ (paper still tests 'sure' ones)
-    if (X.mode === 'live' && o.kind === 'future' && (o.conf !== 'confirmed' || o.gap == null || Math.abs(o.gap) > 0.10)) { skipped(o, 'futures: live only for pairs you confirmed'); continue; }
+    if (X.mode === 'live' && o.kind === 'future' && (o.conf !== 'confirmed' || o.gap == null || Math.abs(o.gap) > 0.10)) continue;
     try {
       if (X.mode === 'live') {
         const r = await LIVE.liveTrade(get, o, X, EXEC, notifyLive);
         if (r && r.status && r.status !== 'missed') slugHits.set(o.pm.slug, Date.now());
         if (r && r.status) { console.log(`[arb LIVE] ${r.label}: ${r.status} ${r.contracts} pairs ${r.status === 'locked' ? '+$' + r.profit : ''} | ${r.steps.join(' → ')}`); if (r.status === 'locked') await notifyLive({ rec: r }); else if (/error/.test(r.status)) await notifyLive({ rec: r, failed: true }); }
-        else if (r && r.skipped) { skipped(o, r.skipped); console.log(`[arb LIVE] skip ${o.label}: ${r.skipped}`); }
-      } else { const r = await EXEC.paperTrade(get, o, X); if (r && r.skipped) skipped(o, r.skipped); if (r && !r.skipped) slugHits.set(o.pm.slug, Date.now()); if (r && !r.skipped) console.log(`[arb paper] ${r.label}: ${r.contracts} pairs, +$${r.profit}`); }
+        else if (r && r.skipped) console.log(`[arb LIVE] skip ${o.label}: ${r.skipped}`);
+      } else { const r = await EXEC.paperTrade(get, o, X); if (r && !r.skipped) slugHits.set(o.pm.slug, Date.now()); if (r && !r.skipped) console.log(`[arb paper] ${r.label}: ${r.contracts} pairs, +$${r.profit}`); }
     } catch (e) { console.warn('[arb exec]', e.message); }
   }
 }
@@ -268,10 +257,8 @@ async function futuresCycle() {
     const p = { yesAsk: m.p.yesAsk, yesBid: m.p.yesBid, noAsk: m.p.yesBid == null ? null : +(1 - m.p.yesBid).toFixed(4), noBid: m.p.yesAsk == null ? null : +(1 - m.p.yesAsk).toFixed(4), slug: m.p.slug, fee: m.p.fee, rules: m.p.rules };
     const label = `${m.p.eventTitle}${m.p.outcome ? ': ' + m.p.outcome : ''}`;
     const r = compare(m.id, label, k, p, { game: `${m.p.cat || ''} · Kalshi: ${m.k.eventTitle}${m.k.outcome ? ' → ' + m.k.outcome : ''}`, league: m.p.cat, kind: 'future',
-      conf: m.conf, score: +m.score.toFixed(2), dateGapDays: m.days, pairId: m.id, kTitle: m.k.title, note: m.boundary ? 'Edge-number mismatch: one side is "above X", the other "X or more". If it lands exactly on X, both legs lose. Not a lock.' : m.conf === 'check' ? 'Auto-matched by text: confirm it is the same question before buying.' : '', boundary: !!m.boundary });
-    if (r) { try { const rc = require('./rules').check(m.k.rules, m.p.rules, m.k.close, m.p.close); r.ruleCheck = rc;
-        if (!rc.ok) { r.conf = 'check'; r.note = 'Rules differ: ' + rc.issues.join(' ') + (r.note ? ' ' + r.note : ''); } else if (rc.warnings.length) r.note = (r.note ? r.note + ' ' : '') + 'Heads-up: ' + rc.warnings.join(' '); } catch {}
-      rows.push(annualize(r, [m.p.close, m.k.close])); }
+      conf: m.conf, score: +m.score.toFixed(2), dateGapDays: m.days, pairId: m.id, kTitle: m.k.title, note: m.conf === 'check' ? 'Auto-matched by text: confirm it is the same question before buying.' : '' });
+    if (r) rows.push(annualize(r, [m.p.close, m.k.close]));
   }
   const opps = rows.filter(r => r.best.profit > 0).sort((a, b) => (b.annualPct ?? 0) - (a.annualPct ?? 0));
   const gaps = rows.filter(r => r.gap != null && Math.abs(r.gap) >= C.gapCents / 100 && r.conf !== 'check').sort((a, b) => Math.abs(b.gap) - Math.abs(a.gap));
@@ -315,21 +302,9 @@ async function futuresLoop() {
     await sleep(Math.max(2, +C.futuresMin || 5) * 60e3);
   }
 }
-async function bracketLoop() { // one-exchange locks on Kalshi bracket / multi-outcome events (scan + alert only)
-  await sleep(90e3);
-  for (;;) { const C = arbCfg(); if (C.enabled !== false && C.brackets !== false) { try { S.brackets = await require('./brackets').scan(get); save('brackets', S.brackets);
-      console.log(`[arb brackets] ${S.brackets.mutuallyExclusive} bracket events, ${S.brackets.found} locks (${S.brackets.secs}s)`); } catch (e) { console.warn('[arb brackets]', e.message); } }
-    await sleep(Math.max(10, +C.bracketMin || 20) * 60e3); }
-}
-async function exitLoop() { // open live locks: can both legs be sold now for at least the settlement profit?
-  await sleep(45e3);
-  for (;;) { try { const L0 = require('./arb-live'); const n = await L0.settleLocks(); if (n) console.log('[arb] settled', n, 'lock(s)'); } catch (e) { console.warn('[arb settle]', e.message); } // Artie lives here, so he marks his own locks settled
-    try { const X = { ...arbCfg(), ...execCfg() }; if (X.mode === 'live') { const L = require('./arb-live'); S.exits = { t: Date.now(), mode: X.earlyExit || 'alert', list: await L.earlyExitScan(X, get, require('./notify-style')) }; save('exits', S.exits); } } catch (e) { console.warn('[arb exit scan]', e.message); }
-    await sleep(5 * 60e3); }
-}
 async function main() {
   console.log('[arb] Kalshi ↔ Polymarket arb bot started (alerts only)');
-  futuresLoop(); exitLoop(); bracketLoop();
+  futuresLoop();
   for (;;) {
     const C = arbCfg();
     if (C.enabled === false) { await sleep(60e3); continue; }

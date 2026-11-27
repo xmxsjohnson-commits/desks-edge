@@ -85,11 +85,6 @@ function dateOk(a, b) { // resolution dates roughly line up (ignore Kalshi's far
   if (!a || !b || year(a) > 2035 || year(b) > 2035) return { ok: true, days: null };
   const days = Math.abs(Date.parse(a) - Date.parse(b)) / 864e5; return { ok: days <= 45, days: Math.round(days) };
 }
-// 'above 82' (83+ wins) vs '82+' / '82 or more' (82 wins): at exactly 82 both legs of a lock lose. Never call those the same question.
-function bound(...parts) { const t = parts.filter(Boolean).join(' ').toLowerCase();
-  const strict = /\b(above|over|more than|greater than|exceeds?|higher than|below|under|less than|fewer than)\s*\$?-?\d/.test(t);
-  const incl = /\d\s*\+|\bor (more|higher|above|less|fewer|lower|below)\b|\bat (least|most)\b|\bgte?\d|\blte?\d/.test(t);
-  return strict && !incl ? 'strict' : incl && !strict ? 'incl' : null; }
 function match(P, K, ix) {
   const pairs = loadPairs(), out = [];
   for (const p of P) {
@@ -119,10 +114,8 @@ function match(P, K, ix) {
     // 'sure' = the question wording is the same word-for-word (after normalizing) + same outcome + same numbers + dates line up. Anything else needs Amos's ✓.
     const evP = new Set([...words(p.eventTitle), ...words(p.sub)]), evK = new Set([...words(best.k.eventTitle), ...words(best.k.sub)]);
     const sameQ = [...evP].every(t => evK.has(t)) && [...evK].every(t => evP.has(t));
-    let conf = best.confirmed ? 'confirmed' : sameQ && best.dateOk && (best.outSim == null || best.outSim >= 0.95) ? 'high' : 'check';
-    const bP = bound(p.eventTitle, p.sub, p.outcome, p.slug), bK = bound(best.k.eventTitle, best.k.sub, best.k.outcome);
-    const boundary = !!(bP && bK && bP !== bK); if (boundary) conf = 'check'; // even if confirmed: the edge number loses both legs
-    out.push({ p, ...best, conf, boundary });
+    const conf = best.confirmed ? 'confirmed' : sameQ && best.dateOk && (best.outSim == null || best.outSim >= 0.95) ? 'high' : 'check';
+    out.push({ p, ...best, conf });
   }
   return out;
 }

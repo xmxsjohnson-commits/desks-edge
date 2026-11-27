@@ -58,13 +58,13 @@ async function notifyAmosPlaced(r, req, opts) {
     if (!shouldNotifyAmos(req, r)) return { sent: false, reason: 'skip' };
     const topic = o.topic && String(o.topic).trim();
     if (!topic) return { sent: false, reason: 'no-topic' };
-    const p = (r && r.params) || {}, { side, price } = namedFromParams(p), qty = +p.quantity, cost = (+price) * qty;
-    const prop = propLabel(o.market, p.marketSlug), c = Number.isFinite(+price) ? Math.round(+price * 100) + '¢' : '?¢';
-    const STY = require('./notify-style');
-    const res = await STY.send({ topic, who: 'amos', verb: 'BOUGHT', what: `${prop} ${String(side).toUpperCase()}`, priority: 4, tab: 'top',
-      line1: `You bought ${qty} ${String(side).toUpperCase()} @ ${c}${Number.isFinite(cost) ? ' ($' + cost.toFixed(2) + ')' : ''}.`,
-      line2: Number.isFinite(+price) ? `Pays $${qty.toFixed(0)} if it hits (+$${(qty - cost).toFixed(2)}).` : '' });
-    const body = res.body || formatAmosBetMessage(r, o.market);
+    const body = formatAmosBetMessage(r, o.market);
+    const fetchFn = o.fetchImpl || fetch;
+    await fetchFn(`https://ntfy.sh/${encodeURIComponent(topic)}`, {
+      method: 'POST',
+      body,
+      headers: { Title: 'BOUGHT - Amos bet', Tags: 'blue_circle', Priority: '4' },
+    });
     if (log) log('[ntfy] Amos bet placed');
     return { sent: true, body };
   } catch (e) {

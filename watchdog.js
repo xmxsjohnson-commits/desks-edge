@@ -73,8 +73,7 @@ async function once(H) {
     checks.push({ name: 'Gary autobet', ok: !quiet, detail: `last check-in ${chiHM(hb.lastPassAt)}${hb.mode ? ' · ' + hb.mode : ''}` });
     if (quiet) await fire('gary-quiet', { who: 'gary', verb: 'GARY QUIET', what: `no check-in for ${Math.round(age / 60e3)} min`, priority: 4, tab: 'results',
       line1: "Games are on but Gary's autobet hasn't run. Restart it on his box.", line2: hb.mode ? `Last mode: ${hb.mode}` : '' }); }
-  else { const down = !!hb?.error && !/404|not found/i.test(String(hb.error)); // 404 = heartbeat not installed yet (fine); timeout/refused = his box is unreachable
-    checks.push({ name: 'Gary autobet', ok: !down, detail: down ? `not reachable (${String(hb.error).slice(0, 60)})` : 'heartbeat not installed on prod yet' }); }
+  else checks.push({ name: 'Gary autobet', ok: true, detail: hb?.error ? `not reachable (${String(hb.error).slice(0, 60)})` : 'heartbeat not installed on prod yet' });
 
   } // end link checks
 
