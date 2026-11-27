@@ -81,5 +81,28 @@ async function place(token, { remote } = {}) {
     line1: `Kalshi · ${filled} @ ${Math.round(avg * 100)}¢ = $${cost.toFixed(2)}`, line2: `Score ${t.score}${t.live ? ' · live' : ''} · ${t.game || ''}` }).catch(() => {});
   return { ok: true, filled, asked: t.qty, avg, cost, orderId: r.order_id || null };
 }
+
+// ---- results: grade each filled bet once its market settles; counts any sells you made in the Kalshi app ----
+const px = v => v == null ? null : +v > 1 ? +v / 100 : +v; // cents or dollars -> dollars
+async function settle() {
+  const A = read(); let changed = 0;
+  for (const b of A) {
+    if (!(b.filled > 0) || b.settledAt) continue;
+    try {
+      const m = (await fetch('https://api.elections.kalshi.com/trade-api/v2/markets/' + b.ticker, { signal: AbortSignal.timeout(10000) }).then(r => r.json())).market || {};
+      if (!m.result) continue;
+      let sold = 0, proceeds = 0;
+      try { const f = await LIVE.kReq('GET', '/portfolio/fills?ticker=' + encodeURIComponent(b.ticker) + '&limit=200');
+        for (const x of f.fills || []) { if (x.action !== 'sell' || x.side !== b.side) continue; const ts = Date.parse(x.created_time || 0); if (ts && ts < b.t) continue;
+          const n = parseFloat(x.count_fp ?? x.count ?? 0) || 0, p = px(b.side === 'yes' ? (x.yes_price_dollars ?? x.yes_price) : (x.no_price_dollars ?? x.no_price)) ?? 0;
+          sold += n; proceeds += n * p - (parseFloat(x.fee_cost ?? 0) || 0); } } catch {}
+      sold = Math.min(sold, b.filled);
+      const held = b.filled - sold, payout = m.result === b.side ? held : 0;
+      b.result = m.result; b.sold = sold; b.payout = money(payout + proceeds); b.pnl = money(payout + proceeds - b.cost); b.settledAt = Date.now(); changed++;
+    } catch {}
+  }
+  if (changed) write(A); return changed;
+}
 const recent = (n = 20) => read().slice(-n).reverse();
-module.exports = { preview, place, balance, spent, recent };
+const results = () => read().filter(b => b.filled > 0 && b.pnl != null).map(b => ({ by: 'Amos', exchange: 'Kalshi', slug: b.ticker, label: 'Kalshi · ' + b.label, time: b.settledAt, betTime: b.t, kind: b.sold >= b.filled ? 'trade' : 'resolution', pnl: b.pnl }));
+module.exports = { preview, place, balance, spent, recent, settle, results };

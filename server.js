@@ -981,7 +981,7 @@ const server = http.createServer(async (req, res) => {
     if (u.pathname === '/api/pm/order' && !isRemoteReq(req)) { try { return send(200, await ACC.fetchOrder(String(u.searchParams.get('id') || ''))); } catch (e) { return send(400, { error: e.message }); } } // read-only, Mac only: fee check
     // ---- Amos's manual Kalshi bets (Top plays → Kalshi card). Same limits as Polymarket; daily cap + budget shared across both. ----
     if (u.pathname === '/api/kalshi/balance') return send(200, await KBET.balance());
-    if (u.pathname === '/api/kalshi/bets') return send(200, { bets: KBET.recent(30), spent: KBET.spent() });
+    if (u.pathname === '/api/kalshi/bets') return send(200, { bets: KBET.recent(30), spent: KBET.spent(), results: KBET.results() });
     if (u.pathname === '/api/kalshi/preview' && req.method === 'POST' && B.config().paused) return send(400, { error: 'Everything is paused (master pause). Unpause in Settings to buy.' });
     if (u.pathname === '/api/kalshi/preview' && req.method === 'POST') { try { { const jb = await readBody(); req._kb = jb; } const pl = (await gameDetailCached(req._kb.gid).catch(() => null))?.kalshiTop?.find(x => x.ticker === req._kb.ticker)?.player; if (pl && playerBets(pl) >= MAX_PER_PLAYER) return send(400, { error: `Max ${MAX_PER_PLAYER} open bets per player: you already hold ${playerBets(pl)} on ${pl}.` }); } catch {}
       try { const L0 = () => ACC.limits(); return send(200, await KBET.preview(req._kb || await readBody(), { gameDetail: gameDetailCached, limits: L0, pmSpent: () => { const l = ACC.limits(); return { today: +l.spentToday || 0, total: +l.spentTotal || 0 }; } })); } catch (e) { return send(400, { error: e.message }); } }
@@ -1161,4 +1161,5 @@ async function syncGaryOrders() {
   } catch (e) { console.warn('[gary-sync]', e.message); GARY_SYNC = { ok: false, t: Date.now(), error: String(e.cause?.code || e.cause?.message || e.message), url }; }
 }
 setInterval(syncGaryOrders, 5 * 60 * 1000); setTimeout(syncGaryOrders, 5000);
+setInterval(() => KBET.settle().catch(e => console.warn('[kalshi settle]', e.message)), 10 * 60e3); setTimeout(() => KBET.settle().catch(() => {}), 30e3); // grade your Kalshi bets for the charts
 module.exports = { parseBox, buildSeries, attachProps, normMarket, elapsed };
