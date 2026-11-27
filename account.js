@@ -54,8 +54,31 @@ async function post(p, body) {
 }
 // ---- hard spending limits (enforced here for every caller: human, bot, or bug) ----
 const LEDGER = path.join(__dirname, 'data', 'spend.json');
-function ledger() { try { return JSON.parse(fs.readFileSync(LEDGER, 'utf8')); } catch { return []; } }
-function saveLedger(L) { fs.writeFileSync(LEDGER, JSON.stringify(L)); }
+// [auditfix B3] Atomic JSON write (tmp + fsync + rename): a crash mid-write can never leave a truncated ledger.
+function atomicWriteJSON(file, obj) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const fd = fs.openSync(tmp, 'w', 0o600);
+  try { fs.writeSync(fd, JSON.stringify(obj)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  fs.renameSync(tmp, file);
+}
+// [auditfix B3] Fail closed: a missing spend ledger is a fresh start ([]), but one that exists and won't parse THROWS.
+// limits() turns that into ledgerError + caps fully used, and checkLimits() refuses every buy. Exits and cancels never read it.
+let lastLedgerErrLog = 0;
+function ledger() {
+  let text;
+  try { text = fs.readFileSync(LEDGER, 'utf8'); } catch (e) { if (e && e.code === 'ENOENT') return []; throw ledgerCorrupt(`read failed: ${e.message}`); }
+  let j;
+  try { j = JSON.parse(text); } catch (e) { throw ledgerCorrupt(`parse failed: ${e.message}`); }
+  if (!Array.isArray(j)) throw ledgerCorrupt('not an array');
+  return j;
+}
+function ledgerCorrupt(why) {
+  const e = new Error(`spend ledger data/spend.json is unreadable (${why})`); e.ledgerCorrupt = true;
+  if (Date.now() - lastLedgerErrLog > 60000) { lastLedgerErrLog = Date.now(); console.error(`[spend] LEDGER CORRUPT: ${e.message}. ALL NEW BUYS BLOCKED until it is repaired. Exits and cancels still run.`); }
+  return e;
+}
+function saveLedger(L) { atomicWriteJSON(LEDGER, L); }
 const dayKey = t => new Date(t).toLocaleDateString('en-CA', { timeZone: 'America/Chicago' });
 const money = n => Math.round((+n + Number.EPSILON) * 10000) / 10000; // 4 dp; caps still compared in dollars
 function isBuySpendRow(x) {
@@ -66,8 +89,21 @@ function isBuySpendRow(x) {
   return true;
 }
 const EXITS_LEDGER = path.join(__dirname, 'data', 'exits.json');
-function exitLedger() { try { return JSON.parse(fs.readFileSync(EXITS_LEDGER, 'utf8')); } catch { return []; } }
-function saveExitLedger(rows) { fs.mkdirSync(path.dirname(EXITS_LEDGER), { recursive: true }); fs.writeFileSync(EXITS_LEDGER, JSON.stringify(rows)); }
+// Exits must keep working even if exits.json is damaged, so a bad file reads as [] — but it is first preserved as
+// exits.json.corrupt-<ts> (never silently overwritten) and logged. Writes are atomic.
+function exitLedger() {
+  let text;
+  try { text = fs.readFileSync(EXITS_LEDGER, 'utf8'); } catch { return []; }
+  try { const j = JSON.parse(text); if (Array.isArray(j)) return j; throw new Error('not an array'); }
+  catch (e) {
+    const keep = `${EXITS_LEDGER}.corrupt-${Date.now()}`;
+    try { fs.copyFileSync(EXITS_LEDGER, keep); fs.chmodSync(keep, 0o600); } catch {}
+    console.error(`[exit] exits.json unreadable (${e.message}); preserved as ${path.basename(keep)}; exits continue with an empty exit ledger.`);
+    try { atomicWriteJSON(EXITS_LEDGER, []); } catch {}
+    return [];
+  }
+}
+function saveExitLedger(rows) { atomicWriteJSON(EXITS_LEDGER, rows); }
 function isSell(o) {
   if (!o) return false;
   const intent = String(o.intent || '');
@@ -87,7 +123,9 @@ function exitCountsTowardCap(x) {
   return true; // placed, filled, or unknown: count
 }
 function limits() {
-  const c = cfg(), L = ledger(), today = dayKey(Date.now());
+  const c = cfg(), today = dayKey(Date.now());
+  let L, ledgerError = null;
+  try { L = ledger(); } catch (e) { L = []; ledgerError = e.message; }
   const buy = L.filter(isBuySpendRow);
   const spentTotal = money(buy.reduce((s, x) => s + (+x.cost || 0), 0)), spentToday = money(buy.filter(x => dayKey(x.t) === today).reduce((s, x) => s + (+x.cost || 0), 0));
   const E = exitLedger();
@@ -96,10 +134,13 @@ function limits() {
   return { totalBudgetUsd: +c.totalBudgetUsd || 0, dailyCapUsd: +c.dailyCapUsd || 0, maxOrderUsd: +c.maxOrderUsd || 25, minScore: +c.minScore || 0, liveEnabled: !!c.liveEnabled, liveMinScore: +c.liveMinScore || 90, minPrice: c.minPrice != null ? +c.minPrice : 0.2, maxPrice: c.maxPrice != null ? +c.maxPrice : 0.8, requireBookAgree: c.requireBookAgree !== false,
     exitsEnabled: !!c.exitsEnabled, exitsAmosMode: amosMode, maxExitsPerDay: +c.maxExitsPerDay || 20, exitsToday,
     noBuysEnabled: c.noBuysEnabled === true,
-    spentTotal, spentToday, ordersToday: buy.filter(x => dayKey(x.t) === today).length };
+    spentTotal, spentToday, ordersToday: buy.filter(x => dayKey(x.t) === today).length,
+    // [auditfix B3] unreadable spend ledger: report caps as fully used (never $0 spent) and flag it.
+    ...(ledgerError ? { ledgerError, spentTotal: +c.totalBudgetUsd || 0, spentToday: +c.dailyCapUsd || 0 } : {}) };
 }
 function checkLimits(cost) {
   const l = limits();
+  if (l.ledgerError) throw new Error(`Blocked: ${l.ledgerError}. No buys until it is repaired.`); // [auditfix B3] fail closed
   if (!l.totalBudgetUsd || !l.dailyCapUsd) throw new Error('Set a total budget and a daily cap first (Results → Connect Polymarket US).');
   if (cost > l.maxOrderUsd) throw new Error(`$${cost.toFixed(2)} is over the per-order cap of $${l.maxOrderUsd}`);
   if (l.spentToday + cost > l.dailyCapUsd + 1e-9) throw new Error(`Daily cap reached: $${l.spentToday.toFixed(2)} of $${l.dailyCapUsd} spent today`);
@@ -175,7 +216,7 @@ async function placeOrder(token) {
   saveLedger(L); // reserve the spend BEFORE sending, so a crash can't double-spend
   const res = await post('/v1/orders', p.params);
   const orderId = res.id || res.order?.id || null;
-  if (orderId) { entry.orderId = orderId; saveLedger(ledger().map(x => x === entry || (x.t === entry.t && x.slug === entry.slug && !x.orderId) ? { ...x, orderId } : x)); }
+  if (orderId) { entry.orderId = orderId; try { saveLedger(ledger().map(x => x === entry || (x.t === entry.t && x.slug === entry.slug && !x.orderId) ? { ...x, orderId } : x)); } catch (e) { console.error('[spend] could not tag order id on the reserve row (order IS placed):', orderId, e.message); } }
   cache = null; return { ...res, id: orderId || res.id, params: p.params };
 }
 async function openOrders() { const r = await get('/v1/orders/open'); return r.orders || []; }
@@ -439,4 +480,4 @@ async function qtyAvailable(slug, opts) {
   return { available, held: pos.qty, working, side: pos.side, expired: !!pos.expired };
 }
 
-module.exports = { _get: get, _post: post, snapshot, creds, previewOrder, placeOrder, openOrders, cancelOrder, limits, reconcileSpend, reconcileExits, creditByOrderId, fetchOrder, isSell, qtyAvailable, exitLedger, wirePrice, namedFromWire, isWorkingExitFor, _orderParams: orderParams, _applyOrderToExit: applyOrderToExit, _applyOrderToSpend: applyOrderToSpend, _orderFilledCost: orderFilledCost, _mapPosition: mapPosition, _setSleep: f => { _sleep = f; } };
+module.exports = { _atomicWriteJSON: atomicWriteJSON, _ledger: ledger, _get: get, _post: post, snapshot, creds, previewOrder, placeOrder, openOrders, cancelOrder, limits, reconcileSpend, reconcileExits, creditByOrderId, fetchOrder, isSell, qtyAvailable, exitLedger, wirePrice, namedFromWire, isWorkingExitFor, _orderParams: orderParams, _applyOrderToExit: applyOrderToExit, _applyOrderToSpend: applyOrderToSpend, _orderFilledCost: orderFilledCost, _mapPosition: mapPosition, _setSleep: f => { _sleep = f; } };

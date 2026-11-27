@@ -5,7 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 
-const ROOT = '/workspace/nfl-live';
+const ROOT = process.env.AUTOBET_ROOT || '/workspace/nfl-live'; // env override for sandboxed tests only; prod never sets it
 const CODE = path.join(ROOT, 'nfl-live');
 const LOG = path.join(ROOT, 'autobet.log');
 const LEDGER_PATH = path.join(ROOT, 'autobet-ledger.json');
@@ -62,15 +62,38 @@ function log(msg) {
   // Supervisor already redirects stdout to the same log; avoid duplicate lines.
 }
 
+// [auditfix B3] Atomic JSON write: tmp file + fsync + rename, so a crash mid-write can never leave a truncated file.
+function atomicWriteJSON(file, obj, space) {
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+  const fd = fs.openSync(tmp, 'w', 0o600);
+  try { fs.writeSync(fd, JSON.stringify(obj, null, space)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  fs.renameSync(tmp, file);
+}
+// [auditfix B3] Fail closed: a missing ledger is a fresh start, but a ledger that exists and won't parse is CORRUPT.
+// Then buys are blocked (pass() checks L.corrupt) and saveLedger refuses to overwrite the file. Cancels and exits keep running.
+let LEDGER_CORRUPT_LOGGED = 0;
 function loadLedger() {
+  let text;
+  try { text = fs.readFileSync(LEDGER_PATH, 'utf8'); } catch (e) {
+    if (e && e.code === 'ENOENT') return { noOrdersEnabled: false, orders: [] };
+    return corruptLedger(`read failed: ${e.message}`);
+  }
   try {
-    const j = JSON.parse(fs.readFileSync(LEDGER_PATH, 'utf8'));
+    const j = JSON.parse(text);
     if (j && Array.isArray(j.orders)) return j;
-  } catch {}
-  return { noOrdersEnabled: false, orders: [] };
+    return corruptLedger('no orders array');
+  } catch (e) {
+    return corruptLedger(`parse failed: ${e.message}`);
+  }
+}
+function corruptLedger(why) {
+  const msg = `LEDGER CORRUPT ${LEDGER_PATH} (${why}): NEW BUYS BLOCKED until it is repaired; cancels and exits still run.`;
+  if (Date.now() - LEDGER_CORRUPT_LOGGED > 60 * 1000) { LEDGER_CORRUPT_LOGGED = Date.now(); log(msg); }
+  return { noOrdersEnabled: false, orders: [], refusals: [], errors: [], corrupt: true, corruptReason: why };
 }
 function saveLedger(L) {
-  fs.writeFileSync(LEDGER_PATH, JSON.stringify(L, null, 2));
+  if (L && L.corrupt) { log(`LEDGER save skipped: ${LEDGER_PATH} is corrupt; not overwriting it.`); return; }
+  atomicWriteJSON(LEDGER_PATH, L, 2);
 }
 function ensureNoBuysOff(L) {
   if (L.noOrdersEnabled !== false) {
@@ -228,14 +251,15 @@ function rulesCheck(play, rec, limits) {
   const maxP = limits && limits.maxPrice != null ? +limits.maxPrice : BAND.max;
   const maxOrder = limits && limits.maxOrderUsd != null ? +limits.maxOrderUsd : MAX_ORDER_USD;
   const abMin = readAutobetMinScore();
-  const liveOn = !!limits.liveEnabled && readAutobetLiveEnabled();
+  const liveOn = !!(limits && limits.liveEnabled) && readAutobetLiveEnabled(); // [auditfix B4] null-safe
   if (live && !liveOn) reasons.push('live betting is off');
   if (!readAutobetBuysEnabled()) reasons.push('autobet.buysEnabled is false');
   if ((rec.side === 'no' || rec.intent === 'ORDER_INTENT_BUY_SHORT') && !NO_BUYS_ON) {
     reasons.push('NO buy while noBuysEnabled is off');
   }
   if (rec.intent === 'ORDER_INTENT_SELL_SHORT' || rec.intent === 'ORDER_INTENT_SELL_LONG') reasons.push('buy record carries a sell intent');
-  if (!(price >= minP && price <= maxP) && !(play && play.bookAgree === true)) {
+  // [auditfix B5] every Gary buy must sit inside the band: no sportsbook-agree exception.
+  if (!(price >= minP - 1e-9 && price <= maxP + 1e-9)) {
     reasons.push(`price ${price} outside ${minP}-${maxP} band`);
   }
   const requireBooks = !(limits && limits.requireBookAgree === false) && !live; // v2: pre-game only
@@ -351,6 +375,15 @@ async function checkMasterPause({ fetchFn, url, timeoutMs, logFn } = {}) {
   }
 }
 
+// [auditfix B3] Any corrupt buy-state file blocks new buys: autobet ledger, the board spend ledger (limits.ledgerError),
+// or gary-orders.json (an untaggable new order would be treated as Amos's).
+function corruptStateReason(L, limits) {
+  if (L && L.corrupt) return `autobet ledger corrupt (${L.corruptReason})`;
+  if (limits && limits.ledgerError) return `board spend ledger unreadable (${limits.ledgerError})`;
+  try { const g = OWNER.loadGaryOrders(); if (g && g.corrupt) return `gary-orders.json corrupt (${g.corruptReason || 'parse failed'})`; } catch (e) { return `gary-orders.json unreadable (${e.message})`; }
+  return null;
+}
+
 function skipWhy(why) {
   const arr = Array.isArray(why) ? why : (why ? [String(why)] : []);
   const re = /books disagree|injury\s*:|questionable|doubtful|\bout\b|injured reserve|\bir\b|not the projected starter|starting qb unclear/i;
@@ -380,7 +413,22 @@ function isStrong(play) { return !!play && play.score != null && Number.isFinite
 // (fee 0.095*p*(1-p), worst-case fill = the limit) must be > 0. First passing step wins; none -> skip (no bid+1c fallback).
 // Not strong: bid+1c (entryPrice) exactly as before.
 function decideEntry(play, limits) {
-  if (!isStrong(play)) return { mode: 'bid+1', price: entryPrice(play), step: null };
+  if (!isStrong(play)) {
+    // [auditfix B5] bid+1c (score below STRONG_TAKE_SCORE, reachable while autobet.minScore < 85): same band and
+    // EV-after-fee-at-the-limit checks as the ask ladder. No sportsbook-agree band exception.
+    const price = entryPrice(play);
+    const limB = limits || {};
+    const minB = limB.minPrice != null ? +limB.minPrice : BAND.min;
+    const maxB = limB.maxPrice != null ? +limB.maxPrice : BAND.max;
+    if (!(price >= 0.01 && price <= 0.99)) return { mode: 'bid+1', skip: true, price, step: null, reason: `bad bid+1 price ${price}` };
+    if (!(price >= minB - 1e-9 && price <= maxB + 1e-9)) return { mode: 'bid+1', skip: true, price, step: null, reason: `bid+1 price ${price} outside ${minB}-${maxB}` };
+    const pW = play && play.pWin != null ? +play.pWin : NaN;
+    if (!Number.isFinite(pW)) return { mode: 'bid+1', skip: true, price, step: null, reason: 'no model pWin to check EV' };
+    const feeB = feePerContract(price);
+    const evB = (pW - price - feeB) / price;
+    if (!(evB > 0)) return { mode: 'bid+1', skip: true, price, step: null, reason: `EV after fee ${evB.toFixed(3)} <= 0 at bid+1 ${price}` };
+    return { mode: 'bid+1', price, step: null, ev: evB, fee: feeB };
+  }
   const lim = limits || {};
   const ask = sideAsk(play);
   const minP = lim.minPrice != null ? +lim.minPrice : BAND.min;
@@ -434,10 +482,9 @@ function markFlag(p, src, entry) {
 function firstFlagAt(p) { const f = loadFlags()[playKey(p)]; return f ? f.t : null; }
 function secs(a, b) { return a && b ? Math.round((b - a) / 100) / 10 : null; }
 
-function outsidePriceBand(price, play) {
-  // Mirrors the server gate so we don't send previews the server will refuse.
-  if (price >= BAND.min && price <= BAND.max) return false;
-  return !(play && play.bookAgree === true);
+function outsidePriceBand(price, play) { // eslint-disable-line no-unused-vars
+  // [auditfix B5] Gary buys: strict band, no sportsbook-agree exception (server orderGate enforces the same for X-Edge-Bot: gary).
+  return !(+price >= BAND.min - 1e-9 && +price <= BAND.max + 1e-9);
 }
 
 // Buy-queue tiebreak: EV after fee per $1 staked. Uses the candidate's model ev (pWin - cost - fee) / cost;
@@ -913,31 +960,71 @@ async function notifyPlaced(p) {
   }
 }
 
+// [auditfix B1] Read-only order status by id (server GET /api/order/:id -> Polymarket GET /v1/order/:id).
+const ORDER_OPEN_STATES = new Set(['ORDER_STATE_NEW', 'ORDER_STATE_PARTIALLY_FILLED', 'ORDER_STATE_PENDING_NEW', 'ORDER_STATE_PENDING_REPLACE', 'ORDER_STATE_PENDING_CANCEL', 'ORDER_STATE_PENDING_RISK']);
+const ORDER_CLOSED_STATES = new Set(['ORDER_STATE_CANCELED', 'ORDER_STATE_EXPIRED', 'ORDER_STATE_REJECTED', 'ORDER_STATE_FILLED']);
+async function fetchOrderById(id) {
+  if (!/^[\w-]+$/.test(String(id || ''))) throw new Error('bad order id');
+  const j = await api(`/api/order/${encodeURIComponent(id)}`);
+  const o = j && (j.order || j);
+  if (!o || !o.state) throw new Error('no order state in response');
+  return o;
+}
+function orderCumQty(o) {
+  if (!o) return null;
+  if (o.cumQuantity != null && Number.isFinite(+o.cumQuantity)) return +o.cumQuantity;
+  if (o.quantity != null && o.leavesQuantity != null) return Math.max(0, +o.quantity - +o.leavesQuantity);
+  return null;
+}
+
 async function cancelDue(L, gamesById) {
   let open = [];
   try {
     const data = await api('/api/orders');
-    open = data.orders || [];
+    // [auditfix B1] A failed read is never "no open orders". Server now answers 502 on an upstream error;
+    // older builds answered 200 {orders: [], error}. Either way: do nothing this pass.
+    if (!data || data.error || !Array.isArray(data.orders)) {
+      log(`CANCEL: open-orders read failed (${(data && data.error) || 'no orders array'}); not marking anything filled this pass.`);
+      return;
+    }
+    open = data.orders;
   } catch (e) {
-    log(`CANCEL: could not list open orders: ${e.message}`);
+    log(`CANCEL: could not list open orders: ${e.message}; not marking anything filled this pass.`);
     return;
   }
   const openById = new Map(open.map((o) => [o.id, o]));
   const todayish = L.orders.filter((o) => o.orderId && (o.status === 'placed' || o.status === 'partial' || o.status === 'open'));
 
   for (const rec of todayish) {
-    const liveOrder = openById.get(rec.orderId);
+    let liveOrder = openById.get(rec.orderId);
     if (!liveOrder) {
-      // No longer open — filled or already cancelled.
-      if (rec.kind !== 'exit' && !rec.closedSeenAt) {
-        rec.closedSeenAt = Date.now();
-        rec.fillStatus = 'filled'; rec.filledQty = rec.qty; // left the open list without an autobet cancel (Polymarket lastTransactTime confirms)
-        log(`FILL-SEEN ${rec.orderId} ${String(rec.side).toUpperCase()} ${rec.player} ${rec.stat} ${rec.line}+ no longer open (filled, or cancelled outside autobet) entry=${rec.entryMode || 'n/a'} flag->seen=${secs(rec.firstFlagAt, rec.closedSeenAt)}s place->seen=${secs(rec.t, rec.closedSeenAt)}s (exact fill time = Polymarket lastTransactTime)`);
+      // [auditfix B1/B13] Missing from the open list: confirm with the exchange (read-only GET order by id) before
+      // marking anything. Never infer a fill from absence.
+      let ex = null;
+      try { ex = await fetchOrderById(rec.orderId); } catch (e) {
+        log(`ORDER-CHECK ${rec.orderId} ${String(rec.side).toUpperCase()} ${rec.player} ${rec.stat} ${rec.line}+ not in open list and order lookup failed (${e.message}); leaving it ${rec.status} and re-checking next pass.`);
+        continue;
       }
-      if (rec.status !== 'filled' && rec.status !== 'cancelled') {
-        rec.status = rec.status === 'placed' || rec.status === 'partial' || rec.status === 'open' ? 'closed' : rec.status;
+      const st = String((ex && ex.state) || '');
+      if (ORDER_OPEN_STATES.has(st)) {
+        liveOrder = ex; // still working on the exchange (open-list lag): manage it below like any open order
+      } else if (ORDER_CLOSED_STATES.has(st)) {
+        const cum = orderCumQty(ex);
+        if (rec.kind !== 'exit' && !rec.closedSeenAt) {
+          rec.closedSeenAt = Date.now();
+          rec.exchangeState = st;
+          rec.filledQty = cum != null ? cum : 0;
+          if (st === 'ORDER_STATE_FILLED') rec.fillStatus = 'filled';
+          else rec.fillStatus = rec.filledQty > 0 ? 'partial-cancelled' : 'unfilled-cancelled';
+          log(`FILL-SEEN ${rec.orderId} ${String(rec.side).toUpperCase()} ${rec.player} ${rec.stat} ${rec.line}+ exchange state=${st} filled=${rec.filledQty}/${rec.qty} entry=${rec.entryMode || 'n/a'} flag->seen=${secs(rec.firstFlagAt, rec.closedSeenAt)}s place->seen=${secs(rec.t, rec.closedSeenAt)}s`);
+        }
+        if (rec.kind === 'exit') { rec.exchangeState = st; rec.filledQty = cum != null ? cum : rec.filledQty; }
+        if (rec.status !== 'filled' && rec.status !== 'cancelled') rec.status = 'closed';
+        continue;
+      } else {
+        log(`ORDER-CHECK ${rec.orderId} not in open list; exchange state "${st || 'unknown'}" is not terminal; leaving it ${rec.status}.`);
+        continue;
       }
-      continue;
     }
     const leaves = liveOrder.leavesQuantity != null ? +liveOrder.leavesQuantity : +liveOrder.quantity;
     if (rec.kind !== 'exit' && !rec.partialSeenAt && liveOrder.quantity != null && leaves < +liveOrder.quantity) {
@@ -948,9 +1035,8 @@ async function cancelDue(L, gamesById) {
     if (rec.kind !== 'exit' && liveOrder.quantity != null) rec.filledQty = Math.max(0, +liveOrder.quantity - leaves);
     if (!leaves || leaves <= 0) continue;
 
-    const intent = String(liveOrder.intent || rec.intent || '');
-    // Never touch a BUY_SHORT / SELL_SHORT test order from another worker.
-    if (intent === 'ORDER_INTENT_BUY_SHORT' || intent === 'ORDER_INTENT_SELL_SHORT') continue;
+    // [auditfix B2] NO-side orders (BUY_SHORT buys, SELL_SHORT exits) get the same kickoff / 10-min live / 10-min exit
+    // cancels as YES. todayish holds only Gary's own ledger records, so no other worker's order is ever touched here.
 
     const g = gamesById.get(String(rec.gid));
     const state = g ? g.state : rec.gameStateAtPlace;
@@ -1091,7 +1177,7 @@ async function placePlay(L, play, game) {
 
   await notifyPlaced(rec);
   rec.intent = rec.intent || params.intent;
-  const violations = rulesCheck(play, rec, null);
+  const violations = rulesCheck(play, rec, LAST_LIMITS); // [auditfix B4] was null -> TypeError on every buy
   if (violations.length) await triggerHalt(`Order ${orderId || rec.slug} outside the rules: ${violations.join('; ')}`);
 
   return { placed: rec };
@@ -2059,6 +2145,14 @@ async function pass() {
     return;
   }
 
+  // [auditfix B3] Fail closed on corrupt state files: never treat an unreadable ledger as "nothing spent / nothing bought".
+  const corruptWhy = corruptStateReason(L, limits);
+  if (corruptWhy) {
+    log(`[skip] ${corruptWhy}: no new buy orders this pass; cancels and exits still ran.`);
+    log('PASS end');
+    return;
+  }
+
   // [guard] a missing limit or score threshold means no buys this pass (no default fill-in).
   const limMissing = ['dailyCapUsd', 'spentToday', 'totalBudgetUsd', 'spentTotal', 'maxOrderUsd', 'minPrice', 'maxPrice'].filter((k) => limits[k] == null || !Number.isFinite(+limits[k]));
   if (!(+limits.minScore > 0)) limMissing.push('minScore');
@@ -2188,6 +2282,7 @@ function buyQueue(top, gamesById, L, limits, { quiet, masterPaused } = {}) {
   if (masterPaused) {
     return { queue: [], yes: 0, no: 0 };
   }
+  if (corruptStateReason(L, limits)) return { queue: [], yes: 0, no: 0 }; // [auditfix B3]
   if (!readAutobetBuysEnabled()) {
     return { queue: [], yes: 0, no: 0 };
   }
@@ -2226,9 +2321,9 @@ function buyQueue(top, gamesById, L, limits, { quiet, masterPaused } = {}) {
         continue;
       }
     } else {
-      const price = entryPrice(p);
-      if (outsidePriceBand(price, p)) {
-        skip(`SKIP out of band ${p.player} @ ${price} (band ${BAND.min}-${BAND.max}, bookAgree=${p.bookAgree})`);
+      const d = decideEntry(p, limits); // [auditfix B5] band (no book exception) + EV after fee at bid+1
+      if (d.skip) {
+        skip(`SKIP bid+1 ${p.side.toUpperCase()} ${p.player} ${p.stat} ${p.line}+ score=${p.score}: ${d.reason}`);
         continue;
       }
     }
@@ -2433,7 +2528,7 @@ async function recapCli() {
 
 if (require.main !== module) {
   // Test hook only (offline unit tests require a sandboxed copy); prod never takes this branch.
-  module.exports = { scoreGate, readAutobetMinScore, readAutobetLiveEnabled, readAutobetBuysEnabled, allowAutobetMarket, decideEntry, sideAsk, isStrong, buyQueue, placePlay, cancelDue, lightLoopActive, lightCheck, waitForNextPass, markFlag, playKey, loadFlags, decideExit, feePerContract, freeRollQty, isArbPosition, isPolymarketPosition, applyExitState, persistDecisionState, exitSendQty, exitChunk, reconcileFreeRoll, getExitState, setExitState, checkMasterPause, shouldSkipBuysForMasterPause, pauseProxyUrl, tsHttpGet,
+  module.exports = { scoreGate, readAutobetMinScore, readAutobetLiveEnabled, readAutobetBuysEnabled, allowAutobetMarket, decideEntry, sideAsk, isStrong, buyQueue, placePlay, cancelDue, lightLoopActive, lightCheck, waitForNextPass, markFlag, playKey, loadFlags, decideExit, feePerContract, freeRollQty, isArbPosition, isPolymarketPosition, applyExitState, persistDecisionState, exitSendQty, exitChunk, reconcileFreeRoll, getExitState, setExitState, checkMasterPause, shouldSkipBuysForMasterPause, pauseProxyUrl, tsHttpGet, rulesCheck, outsidePriceBand, loadLedger, saveLedger, atomicWriteJSON, corruptStateReason, fetchOrderById, pass,
     _set(o) { if ('limits' in o) LAST_LIMITS = o.limits; if ('games' in o) LAST_GAMES = o.games; if ('noBuys' in o) NO_BUYS_ON = o.noBuys; if ('requireBooks' in o) REQUIRE_BOOK_AGREE = o.requireBooks; if (o.band) BAND = o.band; if ('exitStatePath' in o) { EXIT_STATE_PATH = o.exitStatePath; EXIT_STATE = null; } if ('exitState' in o) EXIT_STATE = o.exitState; } };
 } else if (process.argv.includes('--recap-print') || process.argv.includes('--recap-send')) {
   recapCli().catch((e) => { console.error(e.message); process.exit(1); });

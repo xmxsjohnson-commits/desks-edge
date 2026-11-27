@@ -19,17 +19,37 @@ function appendArbOrder(rec) {
 function arbIndex() { const ids = new Set(), slugs = new Set(); for (const o of loadArbOrders().orders) { if (o.orderId) ids.add(String(o.orderId)); if (o.slug) slugs.add(o.slug); } return { ids, slugs }; }
 const isArbSlug = slug => !!slug && arbIndex().slugs.has(slug);
 
+// [auditfix B3] Atomic writes (tmp + fsync + rename). A missing file is a fresh start; a file that exists but won't
+// parse returns { orders: [], corrupt: true } so readers keep working, autobet blocks new buys, and saves refuse to
+// overwrite it (Gary's ownership history is never wiped by a truncated write).
+function atomicWriteJSON(file, obj) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const fd = fs.openSync(tmp, 'w', 0o600);
+  try { fs.writeSync(fd, JSON.stringify(obj, null, 2)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  fs.renameSync(tmp, file);
+}
+let lastGaryErrLog = 0;
 function loadGaryOrders() {
+  let text;
+  try { text = fs.readFileSync(GARY_PATH, 'utf8'); } catch (e) {
+    if (e && e.code === 'ENOENT') return { orders: [] };
+    return garyCorrupt(`read failed: ${e.message}`);
+  }
   try {
-    const j = JSON.parse(fs.readFileSync(GARY_PATH, 'utf8'));
+    const j = JSON.parse(text);
     if (j && Array.isArray(j.orders)) return j;
-  } catch {}
-  return { orders: [] };
+    return garyCorrupt('no orders array');
+  } catch (e) { return garyCorrupt(`parse failed: ${e.message}`); }
+}
+function garyCorrupt(why) {
+  if (Date.now() - lastGaryErrLog > 60000) { lastGaryErrLog = Date.now(); console.error(`[owner] gary-orders.json CORRUPT (${why}): Gary buys blocked; not overwriting it.`); }
+  return { orders: [], corrupt: true, corruptReason: why };
 }
 
 function saveGaryOrders(L) {
-  fs.mkdirSync(path.dirname(GARY_PATH), { recursive: true });
-  fs.writeFileSync(GARY_PATH, JSON.stringify(L, null, 2));
+  if (L && L.corrupt) throw new Error('gary-orders.json is corrupt; refusing to overwrite it');
+  atomicWriteJSON(GARY_PATH, L);
 }
 
 function appendGaryOrder(rec) {

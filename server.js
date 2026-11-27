@@ -695,6 +695,15 @@ async function orderGate(o, opts) {
   // PRE-GAME ONLY (Solomon/Amos 2026-11-22): book lines are only fetched pre-game, so live buys rely on liveMinScore
   // (90) + the strict band below (out-of-band still needs books, which live plays never have).
   if (L.requireBookAgree && !isLive && !(b && b.side === o.side && b.bookAgree === true)) throw new Error(b && b.side === o.side && b.bookAgree === false ? 'Blocked: the sportsbooks disagree with this play.' : 'Blocked: no sportsbook confirmation for this play (requireBookAgree is on).');
+  // [auditfix B5] Gary (X-Edge-Bot: gary): the band holds with NO sportsbook exception, and EV after fee at the limit
+  // price must be > 0. Amos's own buys keep the existing rule (out-of-band allowed when the books agree).
+  if (bot) {
+    if (!(px >= L.minPrice - 1e-9 && px <= L.maxPrice + 1e-9)) throw new Error(`Blocked (Gary): price ${Math.round(px * 100)}¢ is outside ${Math.round(L.minPrice * 100)}–${Math.round(L.maxPrice * 100)}¢ (no sportsbook exception for Gary).`);
+    const pw = b && b.side === o.side && b.pWin != null ? +b.pWin : NaN;
+    if (!Number.isFinite(pw)) throw new Error('Blocked (Gary): no model win probability for this side to check EV.');
+    const evLim = (pw - px - 0.095 * px * (1 - px)) / px;
+    if (!(evLim > 0)) throw new Error(`Blocked (Gary): EV after fee at ${Math.round(px * 100)}¢ is ${evLim.toFixed(3)} (must be > 0).`);
+  }
   if ((px < L.minPrice || px > L.maxPrice) && !(b && b.side === o.side && b.bookAgree === true)) throw new Error(`Blocked by your rule: price ${Math.round(px * 100)}¢ is outside ${Math.round(L.minPrice * 100)}–${Math.round(L.maxPrice * 100)}¢ and the sportsbooks haven't confirmed it.`);
   if (min && (!b || b.side !== o.side || (b.score ?? 0) < min)) throw new Error(`Blocked by your rule: ${isLive ? 'live' : 'pre-game'} plays need ${min}+ (this side scores ${b && b.side === o.side ? b.score : 0}).`);
 }
@@ -849,6 +858,61 @@ function picksLog(opts) {
   const nba = (sport && sport !== 'nba') ? [] : readPicksFile(path.join(DATA_DIR, 'nba-picks.json')).map(p => tag(p, 'nba'));
   return nfl.concat(nba).sort((a, b) => (+b.t || 0) - (+a.t || 0));
 }
+// /api/picks: serve a pre-serialized JSON cache and rebuild it in the background
+// (stale-while-revalidate, single-flight). A timer warms default + ?limit=all
+// (and sport filters) so the first request is not the one that rebuilds.
+const PICKS_API_TTL_MS = 5000;
+const PICKS_API_REFRESH_MS = 4000;
+const picksApiCache = new Map(); // key -> { buf, t }
+let picksApiInflight = null;
+
+function picksApiKey(limitAll, sport) {
+  const sp = limitAll && (sport === 'nba' || sport === 'nfl') ? sport : '';
+  return (limitAll ? 'all' : 'default') + (sp ? ':' + sp : '');
+}
+function sendPicksBuf(res, buf) {
+  res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+  res.end(buf);
+}
+function buildPicksBodies(account) {
+  const amosSlugs = (account.positions || []).filter(p => p.by === 'Amos').map(p => p.slug);
+  const base = { ...PK.summary({ excludeSlugs: amosSlugs }), limits: ACC.limits(), books: B.status(), account, updated: Date.now() };
+  const bodies = {};
+  bodies[picksApiKey(false, '')] = Buffer.from(JSON.stringify(base));
+  for (const sport of ['', 'nba', 'nfl']) {
+    const out = { ...base, picks: picksLog({ sport, excludeSlugs: amosSlugs }) };
+    bodies[picksApiKey(true, sport)] = Buffer.from(JSON.stringify(out));
+  }
+  return bodies;
+}
+async function refreshPicksApiCache(force) {
+  if (picksApiInflight) return picksApiInflight;
+  picksApiInflight = (async () => {
+    try {
+      const account = await accountView(!!force);
+      const bodies = buildPicksBodies(account);
+      const t = Date.now();
+      for (const [k, buf] of Object.entries(bodies)) picksApiCache.set(k, { buf, t });
+    } catch (e) {
+      console.warn('[picks-cache]', e && e.message ? e.message : e);
+      throw e;
+    } finally {
+      picksApiInflight = null;
+    }
+  })();
+  return picksApiInflight;
+}
+function picksApiNeedsRefresh(force) {
+  if (force) return true;
+  const hit = picksApiCache.get(picksApiKey(false, ''));
+  return !hit || (Date.now() - hit.t >= PICKS_API_TTL_MS);
+}
+function kickPicksApiRefresh(force) {
+  refreshPicksApiCache(!!force).catch(() => {});
+}
+kickPicksApiRefresh(false);
+setInterval(() => { if (picksApiNeedsRefresh(false)) kickPicksApiRefresh(false); }, PICKS_API_REFRESH_MS).unref();
+
 const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x');
   const send = (code, body, type = 'application/json') => { res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store' }); res.end(typeof body === 'string' ? body : JSON.stringify(body)); };
@@ -871,14 +935,17 @@ const server = http.createServer(async (req, res) => {
     if (m) return send(200, await gameDetailCached(m[1]));
     if (u.pathname === '/api/top') return send(200, { sport: u.searchParams.get('sport') === 'nba' ? 'nba' : 'nfl', top: u.searchParams.get('sport') === 'nba' ? await NBA.top() : await slateTop(), updated: Date.now(), books: B.status() });
     if (u.pathname === '/api/picks') {
-      const account = await accountView(u.searchParams.has('refresh'));
-      const amosSlugs = (account.positions || []).filter(p => p.by === 'Amos').map(p => p.slug);
-      const out = { ...PK.summary({ excludeSlugs: amosSlugs }), limits: ACC.limits(), books: B.status(), account, updated: Date.now() };
-      if (String(u.searchParams.get('limit') || '').toLowerCase() === 'all') {
-        const sport = String(u.searchParams.get('sport') || '').trim().toLowerCase();
-        out.picks = picksLog({ sport: sport === 'nba' || sport === 'nfl' ? sport : '', excludeSlugs: amosSlugs });
-      }
-      return send(200, out);
+      const limitAll = String(u.searchParams.get('limit') || '').toLowerCase() === 'all';
+      const sport = String(u.searchParams.get('sport') || '').trim().toLowerCase();
+      const force = u.searchParams.has('refresh');
+      const key = picksApiKey(limitAll, sport);
+      if (force || picksApiNeedsRefresh(false)) kickPicksApiRefresh(force);
+      const hit = picksApiCache.get(key);
+      if (hit) return sendPicksBuf(res, hit.buf);
+      try { await refreshPicksApiCache(force); } catch (e) { return send(502, { error: e.message }); }
+      const again = picksApiCache.get(key);
+      if (again) return sendPicksBuf(res, again.buf);
+      return send(502, { error: 'picks cache unavailable' });
     }
     if (u.pathname === '/api/config' && req.method === 'POST') {
       let body = ''; for await (const ch of req) body += ch; const j = JSON.parse(body || '{}');
@@ -910,7 +977,10 @@ const server = http.createServer(async (req, res) => {
       } catch (e) { return send(400, { error: e.message }); }
     }
     if (u.pathname === '/api/order/cancel' && req.method === 'POST') { try { const j = await readBody(); return send(200, await ACC.cancelOrder(j.id, j.slug)); } catch (e) { return send(400, { error: e.message }); } }
-    if (u.pathname === '/api/orders') { try { return send(200, { orders: (await ACC.openOrders()).map(o => ({ ...o, by: OWNER.ownerOfOrder(o) })) }); } catch (e) { return send(200, { orders: [], error: e.message }); } }
+    // [auditfix B1] an upstream failure is a 502, never "200 + no open orders" (callers must not infer fills from it).
+    if (u.pathname === '/api/orders') { try { return send(200, { orders: (await ACC.openOrders()).map(o => ({ ...o, by: OWNER.ownerOfOrder(o) })) }); } catch (e) { return send(502, { orders: null, error: e.message }); } }
+    // [auditfix B1] read-only order status by id (Polymarket GET /v1/order/:id): state, quantity, leavesQuantity, cumQuantity, avgPx.
+    { const om = req.method === 'GET' && /^\/api\/order\/([\w-]+)$/.exec(u.pathname); if (om && !['preview', 'place', 'cancel'].includes(om[1])) { try { const o = await ACC.fetchOrder(om[1]); return send(200, { order: o, by: OWNER.ownerOfOrder(o) }); } catch (e) { return send(502, { error: e.message }); } } }
     if (u.pathname === '/api/remote-config' && req.method === 'GET') { const c = B.config(); return send(200, { enabled: !!c.remoteEnabled, login: c.remoteLogin || '', hasPin: !!c.remotePinHash, youAreRemote: isRemoteReq(req), yourLogin: String(req.headers['tailscale-user-login'] || '') || null }); }
     if (u.pathname === '/api/arb/mode' && req.method === 'POST') { // Off / Paper / Live from the phone (PIN). Uses the caps + key already saved at the Mac; changes nothing else.
       const j = await readBody(), a = { ...(B.config().arb || {}) }, x = { ...(a.exec || {}) };
