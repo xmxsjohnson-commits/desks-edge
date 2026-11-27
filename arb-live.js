@@ -89,13 +89,18 @@ function halt(reason, rec) { fs.writeFileSync(HALT, JSON.stringify({ t: Date.now
 function clearHalt() { try { fs.unlinkSync(HALT); } catch { fs.writeFileSync(HALT, 'null'); } }
 function liveSummary() {
   const L = readLive().filter(x => x.status === 'locked'), today = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Chicago' }), wk = Date.now() - 7 * 864e5;
-  const sum = xs => ({ locks: xs.length, deployed: +xs.reduce((t, x) => t + x.yCost + x.nCost + x.fees, 0).toFixed(2), profit: +xs.reduce((t, x) => t + x.profit, 0).toFixed(2) });
+  // Honest money: profit counts only once cash is back (settled or cashed out). Unsettled locks are "pending". Failed trades (one leg, wrong pair) count their losses.
+  const ALL = readLive(), real = x => x.status === 'locked' && x.settled ? +(x.profit || 0) : -(+(x.loss || 0));
+  const sum = xs => { const ids = new Set(xs.map(x => x.t + '|' + x.key)); const ys = ALL.filter(x => ids.has(x.t + '|' + x.key) || (x.status !== 'locked' && (x.loss || 0) > 0 && xs.dayOk(x)));
+    return { locks: xs.length, deployed: +xs.reduce((t, x) => t + x.yCost + x.nCost + x.fees, 0).toFixed(2), profit: +ys.reduce((t, x) => t + real(x), 0).toFixed(2),
+      pending: +xs.filter(x => !x.settled).reduce((t, x) => t + (x.profit || 0), 0).toFixed(2), failed: ys.filter(x => x.status !== 'locked').length }; };
+  const tag = (xs, f) => Object.assign(xs, { dayOk: f });
   const open = L.filter(x => !x.settled);
-  return { today: sum(L.filter(x => x.day === today)), week: sum(L.filter(x => x.t >= wk)), openUsd: +open.reduce((t, x) => t + x.yCost + x.nCost, 0).toFixed(2),
+  return { today: sum(tag(L.filter(x => x.day === today), x => x.day === today)), week: sum(tag(L.filter(x => x.t >= wk), x => x.t >= wk)), allTime: sum(tag(L.slice(), () => true)), openUsd: +open.reduce((t, x) => t + x.yCost + x.nCost, 0).toFixed(2),
     recent: readLive().slice(-20).reverse(), halted: halted(),
     // every live attempt, oldest first, for the Arb tab's performance chart
     history: readLive().map(x => ({ t: x.t, day: x.day, label: x.label, kind: x.kind || 'game', status: x.status, cost: +((x.yCost || 0) + (x.nCost || 0) + (x.fees || 0)).toFixed(2),
-      profit: x.status === 'locked' ? +(x.profit || 0) : 0, loss: +(x.loss || 0), settled: !!x.settled, result: x.result || null })) };
+      profit: x.status === 'locked' && x.settled ? +(x.profit || 0) : 0, pending: x.status === 'locked' && !x.settled ? +(x.profit || 0) : 0, loss: +(x.loss || 0), settled: !!x.settled, result: x.result || null })) };
 }
 
 // ---------- the trade ----------
