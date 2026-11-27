@@ -68,6 +68,26 @@ function teamsMatch(kTitle, pTitle) {
   return teams.every(ws => { const d = ws.filter(w => !GENERIC.has(w)); return (d.length ? d : ws).some(w => p.includes(' ' + w + ' ')); });
 }
 
+
+// ---------- LIVE safety gates (game markets). Every rule here exists because real money was lost without it. ----------
+// 1. Both exchanges must price the same outcome within 10¢. Real locks are a few cents apart; the Princeton/St. Thomas and Paris/Brest mispairs were 15-25¢ apart.
+// 2. The Polymarket game date must equal Kalshi's (both name games by their local date; Princeton/UNCW 11-27 vs Princeton/St. Thomas 11-28 fails here).
+// 3. Breaker: any failed live trade (one-legged, unconfirmed, wrong pair) or $5+ realized loss in the last 24h stops new live trades until Amos clears it.
+function liveSafety(o) {
+  if (o.gap == null || Math.abs(o.gap) > 0.10) return `safety: exchanges ${o.gap == null ? 'not both priced' : Math.round(Math.abs(o.gap) * 100) + '¢ apart'} (live needs ≤10¢)`;
+  const ev = String(o.k?.ticker || '').split('-').slice(0, 2).join('-'), info = parseSuffix(ev), pd = (String(o.pm?.slug || '').match(/(\d{4}-\d{2}-\d{2})/) || [])[1];
+  if (!info || !pd) return 'safety: could not read both game dates';
+  if (pd !== info.date) return `safety: Polymarket game is ${pd}, Kalshi game is ${info.date}`;
+  let cleared = 0; try { cleared = +JSON.parse(fs.readFileSync(path.join(__dirname, 'data', 'arb-breaker.json'), 'utf8')).t || 0; } catch {}
+  const since = Math.max(Date.now() - 864e5, cleared), A = (() => { try { return JSON.parse(fs.readFileSync(path.join(__dirname, 'data', 'arb-live.json'), 'utf8')); } catch { return []; } })();
+  const bad = A.filter(x => x.t > since && /UNHEDGED|UNVERIFIED|MISPAIRED/.test(x.status || ''));
+  const lost = A.filter(x => x.t > since && x.status !== 'locked').reduce((t, x) => t + Math.abs(+x.loss || 0), 0);
+  if (bad.length || lost >= 5) { const why = `${bad.length ? bad.length + ' failed live trade(s)' : '$' + lost.toFixed(2) + ' lost'} in the last 24h`;
+    if (!LIVE.halted()) LIVE.halt(`Safety breaker: ${why}. Check the Artie tab, then clear the halt to resume.`, bad[0] || null);
+    return 'safety breaker: ' + why; }
+  return null;
+}
+
 // ---------- find the Polymarket event for a Kalshi game ----------
 const FALLBACK_SLUGS = new Set(); // slugs found by name search (not built from Kalshi's team codes) get a strict both-teams check
 const pmSlugCache = new Map(); // kalshi event -> { slug|null, t }
@@ -240,6 +260,7 @@ async function autoTrade(opps, gate) {
     if (gate && !gate(o)) { skipped(o, 'settles too far out for the %/yr bar'); continue; }
     // Futures go LIVE only on pairs Amos confirmed on the board, and only when both exchanges price them within 10¢ (paper still tests 'sure' ones)
     if (X.mode === 'live' && o.kind === 'future' && (o.conf !== 'confirmed' || o.gap == null || Math.abs(o.gap) > 0.10)) { skipped(o, 'futures: live only for pairs you confirmed'); continue; }
+    if (X.mode === 'live' && o.kind !== 'future') { const why = liveSafety(o); if (why) { skipped(o, why); continue; } }
     try {
       if (X.mode === 'live') {
         const r = await LIVE.liveTrade(get, o, X, EXEC, notifyLive);
@@ -349,4 +370,4 @@ async function main() {
   }
 }
 if (require.main === module) main();
-module.exports = { teamsMatch, cycle, futuresCycle, parseSuffix, compare, pmQuote, kQuote, lk };
+module.exports = { teamsMatch, liveSafety, cycle, futuresCycle, parseSuffix, compare, pmQuote, kQuote, lk };

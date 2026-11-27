@@ -86,12 +86,12 @@ function readLive() { try { return JSON.parse(fs.readFileSync(LIVE, 'utf8')); } 
 function writeLive(L) { fs.mkdirSync(DATA, { recursive: true }); fs.writeFileSync(LIVE, JSON.stringify(L.slice(-5000))); }
 function halted() { try { return JSON.parse(fs.readFileSync(HALT, 'utf8')); } catch { return null; } }
 function halt(reason, rec) { fs.writeFileSync(HALT, JSON.stringify({ t: Date.now(), reason, rec })); }
-function clearHalt() { try { fs.unlinkSync(HALT); } catch { fs.writeFileSync(HALT, 'null'); } }
+function clearHalt() { try { fs.unlinkSync(HALT); } catch { fs.writeFileSync(HALT, 'null'); } try { fs.writeFileSync(path.join(DATA, 'arb-breaker.json'), JSON.stringify({ t: Date.now() })); } catch {} } // clearing also resets the safety breaker (only trades after now count)
 function liveSummary() {
   const L = readLive().filter(x => x.status === 'locked'), today = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Chicago' }), wk = Date.now() - 7 * 864e5;
   // Honest money: profit counts only once cash is back (settled or cashed out). Unsettled locks are "pending". Failed trades (one leg, wrong pair) count their losses.
-  const ALL = readLive(), real = x => x.status === 'locked' && x.settled ? +(x.profit || 0) : -(+(x.loss || 0));
-  const sum = xs => { const ids = new Set(xs.map(x => x.t + '|' + x.key)); const ys = ALL.filter(x => ids.has(x.t + '|' + x.key) || (x.status !== 'locked' && (x.loss || 0) > 0 && xs.dayOk(x)));
+  const ALL = readLive(), real = x => x.status === 'locked' && x.settled ? +(x.profit || 0) : -Math.abs(+(x.loss || 0));
+  const sum = xs => { const ids = new Set(xs.map(x => x.t + '|' + x.key)); const ys = ALL.filter(x => ids.has(x.t + '|' + x.key) || (x.status !== 'locked' && Math.abs(x.loss || 0) > 0 && xs.dayOk(x)));
     return { locks: xs.length, deployed: +xs.reduce((t, x) => t + x.yCost + x.nCost + x.fees, 0).toFixed(2), profit: +ys.reduce((t, x) => t + real(x), 0).toFixed(2),
       pending: +xs.filter(x => !x.settled).reduce((t, x) => t + (x.profit || 0), 0).toFixed(2), failed: ys.filter(x => x.status !== 'locked').length }; };
   const tag = (xs, f) => Object.assign(xs, { dayOk: f });
@@ -128,6 +128,8 @@ async function liveTrade(get, o, X, EXEC, notify) {
     // worst price on each ladder for n contracts = our fill-or-kill limit
     const worst = (lad, q) => { let left = q; for (const l of lad) { left -= l.q; if (left <= 0) return l.p; } return null; };
     const kPx = worst(kL, n), pPx = worst(pL, n); if (kPx == null || pPx == null) return { skipped: 'order book too thin' };
+    // Polymarket is the leg that has failed to fill (Chicago 11/25). Only go if its book shows 2x our size at our price, so a moving book can't leave Kalshi alone.
+    const pDepth = pL.filter(l => l.p <= pPx + 1e-9).reduce((t, l) => t + l.q, 0); if (pDepth < 2 * n) return { skipped: `Polymarket depth ${Math.floor(pDepth)} < 2x ${n} contracts` };
     // own caps (Amos's numbers)
     const today = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Chicago' }), all = readLive(), locked = all.filter(x => x.status === 'locked');
     const spentToday = locked.filter(x => x.day === today).reduce((t, x) => t + x.yCost + x.nCost, 0);
@@ -165,7 +167,11 @@ async function liveTrade(get, o, X, EXEC, notify) {
       const kSpend = kPx * kFilled, pSpend = rec.pm.px * kFilled; // FOK limits = most we paid (fills can be better)
       if (kIsYes) { rec.yCost = +kSpend.toFixed(2); rec.nCost = +pSpend.toFixed(2); } else { rec.yCost = +pSpend.toFixed(2); rec.nCost = +kSpend.toFixed(2); }
       rec.fees = +((kFee(kPx) + pFee(rec.pm.px)) * kFilled).toFixed(2); rec.profit = +(kFilled - rec.yCost - rec.nCost - rec.fees).toFixed(2);
-      save(); return rec;
+      save();
+      const v = await verifyLock(rec); rec.verified = v;
+      if (!v.ok) { rec.status = 'UNVERIFIED'; rec.steps.push(`Account check failed: Kalshi holds ${v.kHave ?? '?'}/${v.kNeed ?? rec.contracts}, Polymarket holds ${v.pHave ?? '?'}/${v.pNeed ?? rec.contracts}${v.error ? ' (' + v.error + ')' : ''}`); save();
+        halt(`Lock on ${rec.label} could not be confirmed in both accounts. Live trading stopped until you check it.`, rec); if (notify) await notify({ halt: true, rec }).catch(() => {}); }
+      return rec;
     }
     // UNWIND: sell the Kalshi leg back (limit a few cents under the best bid, immediate-or-cancel)
     const hedged = p2?.filled || 0, toSell = kFilled - hedged;
@@ -183,6 +189,27 @@ async function liveTrade(get, o, X, EXEC, notify) {
       if (notify) await notify({ halt: true, rec }).catch(() => {}); }
     return rec;
   } finally { busy = false; }
+}
+
+// After every lock, read BOTH accounts and confirm the positions really exist (catches any misread fill, like Chicago 11/25).
+async function kalshiHeld(ticker) {
+  const r = await kReq('GET', '/portfolio/positions?ticker=' + encodeURIComponent(ticker));
+  const p = (r.market_positions || []).find(x => x.ticker === ticker); if (!p) return { yes: 0, no: 0 };
+  const n = parseFloat(p.position_fp ?? p.position ?? 0) || 0; return { yes: Math.max(0, n), no: Math.max(0, -n) };
+}
+async function verifyLock(rec) {
+  const open = readLive().filter(x => x.status === 'locked' && !x.settled);
+  const kNeed = open.filter(x => x.kalshi?.ticker === rec.kalshi.ticker && x.kalshi?.side === rec.kalshi.side).reduce((t, x) => t + x.contracts, 0) || rec.contracts;
+  const pNeed = open.filter(x => x.pm?.slug === rec.pm.slug && x.pm?.side === rec.pm.side).reduce((t, x) => t + x.contracts, 0) || rec.contracts;
+  for (let i = 0; i < 3; i++) {
+    try {
+      const k = await kalshiHeld(rec.kalshi.ticker), kHave = k[rec.kalshi.side] || 0;
+      const q = await ACC.qtyAvailable(rec.pm.slug), want = rec.pm.side === 'long' ? 'yes' : 'no', pHave = q.side === want ? +q.held || 0 : 0;
+      if (kHave >= kNeed - 1e-9 && pHave >= pNeed - 1e-9) return { ok: true, kHave, pHave };
+      if (i === 2) return { ok: false, kHave, kNeed, pHave, pNeed };
+    } catch (e) { if (i === 2) return { ok: false, error: e.message }; }
+    await sleep(3000);
+  }
 }
 async function kalshiShardCash() { const r = await kReq('GET', '/portfolio/balance'); const m = {}; for (const b of r.balance_breakdown || []) m[b.exchange_index] = +b.balance; return m; }
 async function marketShard(ticker) { const r = await fetch(K + '/markets/' + ticker, { signal: AbortSignal.timeout(10000) }).then(x => x.json()).catch(() => null); const ex = r?.market?.exchange_index; return Number.isInteger(ex) ? ex : 0; }
@@ -279,4 +306,4 @@ async function earlyExitScan(X, get, notifyStyle) {
   return out;
 }
 
-module.exports = { exitQuote, earlyExit, earlyExitScan, kReq, kalshiOrder, marketShard, settleLocks, todayNumbers, halt, kalshiShardTransfer, kalshiShardCash, kalshiBalanceDetail, liveTrade, liveSummary, clearHalt, halted, kalshiBalance, kalshiKey, kalshiTestOrder };
+module.exports = { verifyLock, kalshiHeld, exitQuote, earlyExit, earlyExitScan, kReq, kalshiOrder, marketShard, settleLocks, todayNumbers, halt, kalshiShardTransfer, kalshiShardCash, kalshiBalanceDetail, liveTrade, liveSummary, clearHalt, halted, kalshiBalance, kalshiKey, kalshiTestOrder };
