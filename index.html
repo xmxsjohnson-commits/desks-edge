@@ -614,7 +614,7 @@ window.arbClearHalt = async () => { if (!confirm('Clear the halt? Only do this a
 function arbPerf(LV){
   const H = (LV.history || []).filter(x => x.status !== 'starting'); if (!H.length) return '';
   const D = x => '$' + (+x || 0).toFixed(2), L = H.filter(x => x.status === 'locked'), fails = H.filter(x => x.status !== 'locked' && x.status !== 'missed'), missed = H.filter(x => x.status === 'missed');
-  const profit = L.reduce((s, x) => s + x.profit, 0), lost = H.reduce((s, x) => s + (x.loss || 0), 0), dep = L.reduce((s, x) => s + x.cost, 0);
+  const profit = L.reduce((s, x) => s + x.profit, 0), lost = H.reduce((s, x) => s + (x.loss || 0), 0), dep = L.reduce((s, x) => s + x.cost, 0), pend = H.reduce((s, x) => s + (x.pending || 0), 0), net = profit + lost;
   const paid = L.filter(x => x.settled), open = L.filter(x => !x.settled), openUsd = open.reduce((s, x) => s + x.cost, 0);
   const rate = Math.round(L.length / Math.max(1, L.length + fails.length) * 100);
   // chart: cumulative locked profit (net of losses) per attempt; red dots = failed attempts
@@ -622,27 +622,27 @@ function arbPerf(LV){
   const mx = Math.max(0.5, ...pts.map(p => p.v)), mn = Math.min(0, ...pts.map(p => p.v)), X = i => pad + (pts.length < 2 ? 0 : i / (pts.length - 1) * (W - 2 * pad)), Y = v => Hh - pad - (v - mn) / (mx - mn || 1) * (Hh - 2 * pad);
   const line = pts.map((p, i) => `${X(i).toFixed(1)},${Y(p.v).toFixed(1)}`).join(' ');
   const area = `${X(0).toFixed(1)},${Y(0).toFixed(1)} ${line} ${X(pts.length - 1).toFixed(1)},${Y(0).toFixed(1)}`;
-  const dots = pts.map((p, i) => p.x.status === 'locked' ? `<circle cx="${X(i).toFixed(1)}" cy="${Y(p.v).toFixed(1)}" r="3.5" fill="var(--grn,#2fbf71)"><title>${esc(p.x.label)}: +${D(p.x.profit)}</title></circle>`
+  const dots = pts.map((p, i) => p.x.status === 'locked' ? `<circle cx="${X(i).toFixed(1)}" cy="${Y(p.v).toFixed(1)}" r="3.5" fill="var(--grn,#2fbf71)"><title>${esc(p.x.label)}: ${p.x.settled ? '+' + D(p.x.profit) : 'pending +' + D(p.x.pending)}</title></circle>`
     : `<circle cx="${X(i).toFixed(1)}" cy="${Y(p.v).toFixed(1)}" r="4.5" fill="none" stroke="${p.x.status === 'missed' ? 'var(--mute)' : 'var(--red,#e5484d)'}" stroke-width="2"><title>${esc(p.x.label)}: ${esc(p.x.status)}</title></circle>`).join('');
   const dl = t => new Date(t).toLocaleDateString([], { month: 'short', day: 'numeric' });
   const chart = `<svg viewBox="0 0 ${W} ${Hh}" style="width:100%;height:auto;display:block" role="img" aria-label="Artie profit over time">
     <line x1="${pad}" x2="${W - pad}" y1="${Y(0).toFixed(1)}" y2="${Y(0).toFixed(1)}" stroke="currentColor" stroke-opacity=".15" stroke-dasharray="3 4"/>
     <polygon points="${area}" fill="var(--grn,#2fbf71)" fill-opacity=".10"/><polyline points="${line}" fill="none" stroke="var(--grn,#2fbf71)" stroke-width="2.5" stroke-linejoin="round"/>${dots}
     <text x="${pad}" y="${Hh - 6}" font-size="11" fill="currentColor" opacity=".55">${dl(H[0].t)}</text><text x="${W - pad}" y="${Hh - 6}" font-size="11" text-anchor="end" fill="currentColor" opacity=".55">${dl(H[H.length - 1].t)}</text>
-    <text x="${W - pad}" y="${(Y(pts[pts.length - 1].v) - 8).toFixed(1)}" font-size="13" font-weight="800" text-anchor="end" fill="var(--grn,#2fbf71)">${(c >= 0 ? '+' : '−') + D(Math.abs(c))}</text></svg>`;
+    <text x="${W - pad}" y="${(Y(pts[pts.length - 1].v) - 8).toFixed(1)}" font-size="13" font-weight="800" text-anchor="end" fill="${c >= 0 ? 'var(--grn,#2fbf71)' : 'var(--red,#e5484d)'}">${(c >= 0 ? '+' : '−') + D(Math.abs(c))}</text></svg>`;
   // by day
   const days = {}; for (const x of H) { const k = dl(x.t); const d = days[k] ||= { locks: 0, fails: 0, profit: 0 }; if (x.status === 'locked') { d.locks++; d.profit += x.profit; } else if (x.status !== 'missed') d.fails++; d.profit += x.loss || 0; }
   const dmax = Math.max(1, ...Object.values(days).map(d => d.locks + d.fails));
   const dayRows = Object.entries(days).map(([k, d]) => `<div style="display:grid;grid-template-columns:56px 1fr 70px;gap:8px;align-items:center"><span class="muted">${k}</span>
     <span style="display:flex;height:10px;border-radius:6px;overflow:hidden;background:var(--nbg2,rgba(127,127,127,.12))"><i style="width:${d.locks / dmax * 100}%;background:var(--grn,#2fbf71)"></i><i style="width:${d.fails / dmax * 100}%;background:var(--red,#e5484d)"></i></span>
     <b style="text-align:right;color:${d.profit >= 0 ? 'var(--grn,#2fbf71)' : 'var(--red,#e5484d)'}">${d.profit >= 0 ? '+' : '−'}${D(Math.abs(d.profit))}</b></div>`).join('');
-  const kinds = ['game', 'future'].map(k => { const xs = L.filter(x => (x.kind === 'future' ? 'future' : 'game') === k); return xs.length ? `<span>${k === 'game' ? '🏟 Games' : '🌐 Futures'}: <b>${xs.length}</b> · <b style="color:var(--grn,#2fbf71)">+${D(xs.reduce((s, x) => s + x.profit, 0))}</b></span>` : ''; }).join('');
+  const kinds = ['game', 'future'].map(k => { const xs = H.filter(x => (x.kind === 'future' ? 'future' : 'game') === k && x.status !== 'missed'); const v = xs.reduce((s, x) => s + x.profit + (x.loss || 0), 0); return xs.length ? `<span>${k === 'game' ? '🏟 Games' : '🌐 Futures'}: <b>${xs.length}</b> · <b style="color:${v >= 0 ? 'var(--grn,#2fbf71)' : 'var(--red,#e5484d)'}">${v >= 0 ? '+' : '−'}${D(Math.abs(v))}</b></span>` : ''; }).join('');
   const tile = (lbl, val, sub, col) => `<div class="inset pad" style="padding:10px 12px"><div class="small muted">${lbl}</div><div style="font-size:20px;font-weight:800;${col ? 'color:' + col : ''}">${val}</div>${sub ? `<div class="small muted">${sub}</div>` : ''}</div>`;
   return `<div class="raised pad" style="margin:8px 0"><h3 class="acth">📈 Artie's performance <span class="muted small">every live attempt since day 1</span></h3>
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin:8px 0">
-      ${tile('Locked profit', '+' + D(profit), lost ? `${D(lost)} lost on failed legs` : 'no losses booked', 'var(--grn,#2fbf71)')}
+      ${tile('Real profit', (net >= 0 ? '+' : '−') + D(Math.abs(net)), `+${D(profit)} paid out · −${D(Math.abs(lost))} lost on failed trades${pend ? ` · +${D(pend)} pending` : ''}`, net >= 0 ? 'var(--grn,#2fbf71)' : 'var(--red,#e5484d)')}
       ${tile('Success rate', rate + '%', `${L.length} locked · ${fails.length} failed · ${missed.length} missed`)}
-      ${tile('Return', dep ? (profit / dep * 100).toFixed(1) + '%' : '–', `on ${D(dep)} deployed`)}
+      ${tile('Return', dep ? (net / dep * 100).toFixed(1) + '%' : '–', `on ${D(dep)} deployed`)}
       ${tile('Paid out', paid.length + ' of ' + L.length, open.length ? `${D(openUsd)} still tied up` : 'all settled')}
     </div>${chart}
     <div class="small muted" style="margin:4px 0 10px">● green = locked · <span style="color:var(--red,#e5484d)">○ red</span> = failed (error or unhedged) · ○ grey = missed (nothing bought)</div>
@@ -780,8 +780,8 @@ function botStats(){
   const tr = (A.trades || []).filter(x => x.pnl != null && x.time).map(x => ({ ...x, ms: tm(x) })).sort((a, b) => a.ms - b.ms);
   const one = by => { const mine = tr.filter(x => (x.by || 'Amos') === by);
     return { today: mine.filter(x => new Date(x.ms).toDateString() === day).reduce((a, x) => a + x.pnl, 0), series: [0, ...cum(mine.filter(x => x.ms >= wk).map(x => x.pnl))], open: pos.filter(p => (p.by || 'Amos') === by).length }; };
-  const L = S.arb?.live || {}, rec = (L.recent || []).filter(x => x.status === 'locked').slice().reverse();
-  return { you: one('Amos'), gary: one('Gary'), arb: { today: L.today?.profit || 0, locks: L.today?.locks || 0, series: [0, ...cum(rec.map(x => x.profit))], mode: S.arb?.exec?.mode || '—', halted: !!L.halted } };
+  const L = S.arb?.live || {}, rec = (L.history || []).filter(x => x.status !== 'starting' && x.status !== 'missed');
+  return { you: one('Amos'), gary: one('Gary'), arb: { today: L.today?.profit || 0, locks: L.today?.locks || 0, series: [0, ...cum(rec.map(x => (x.profit || 0) + (x.loss || 0)))], mode: S.arb?.exec?.mode || '—', halted: !!L.halted } };
 }
 function nowScreen(t, botsOnly){
   const pos = (S.acct?.positions || []).filter(p => p.qty > 0 && !p.expired && (p.by || 'Amos') === 'Amos');
@@ -850,8 +850,8 @@ window.unhideAll = () => { HIDDEN.clear(); try { localStorage.removeItem('edgehi
 // money timeline: cumulative profit by day for You / Gary / Arb, drag to any night
 function moneyTimeline(){
   const A = S.acct || {}, tm = x => typeof x.time === 'number' ? x.time : Date.parse(x.time), dk = t => new Date(t).toLocaleDateString('en-CA');
-  const tr = (A.trades || []).filter(x => x.pnl != null && x.time).map(x => ({ ...x, ms: tm(x), by: x.by || 'Amos' }));
-  const arb = (S.arb?.live?.recent || []).filter(x => x.status === 'locked').map(x => ({ ms: x.t, by: 'Arb', pnl: x.profit, label: x.label }));
+  const tr = (A.trades || []).filter(x => x.pnl != null && x.time && x.by !== 'Arb').map(x => ({ ...x, ms: tm(x), by: x.by || 'Amos' })); // Artie's Polymarket legs are half a hedge; his real result comes from his own ledger below
+  const arb = (S.arb?.live?.history || []).map(x => ({ ms: x.t, by: 'Arb', pnl: (x.profit || 0) + (x.loss || 0), label: x.label })).filter(x => x.pnl);
   const all = [...tr, ...arb]; if (!all.length) return '';
   const days = [...new Set(all.map(x => dk(x.ms)))].sort().slice(-30), W = 640, H = 150, pad = 8;
   const series = by => { let c = 0; return days.map(d => +(c += all.filter(x => x.by === by && dk(x.ms) === d).reduce((a, x) => a + x.pnl, 0)).toFixed(2)); };
@@ -985,10 +985,10 @@ function renderResults(){
   const nGaryO = (S.orders || []).filter(o => o.by === 'Gary').length, nAmosO = (S.orders || []).filter(o => o.by === 'Amos').length;
   const ownBadge = by => `<span class="by ${by === 'Gary' ? 'gary' : by === 'Arb' ? 'arb' : 'amos'}">${by === 'Gary' ? 'Gary' : by === 'Arb' ? 'Artie' : 'You'}</span>`;
   const acct = !ac.connected ? '' : ac.error ? `<section><div class="err">Polymarket account: ${esc(ac.error)}</div></section>` : `<section><div class="sh"><h2>Polymarket account</h2><p>Your bets and Gary's. Refreshes every minute. Keys and trading on/off are in ⚙️ Settings.</p></div>
-    <div class="tiles">${tile('Open positions', ac.summary.openCount)}${tile('Open cost → value', `${money(ac.summary.openCost)} → ${money(ac.summary.openValue)}`, col(ac.summary.openValue - ac.summary.openCost))}${tile('Realized P/L', money(ac.summary.realized), col(ac.summary.realized))}</div>
+    <div class="tiles">${tile('Open positions', ac.summary.openCount)}${tile('Open cost → value', `${money(ac.summary.openCost)} → ${money(ac.summary.openValue)}`, col(ac.summary.openValue - ac.summary.openCost))}${(() => { const rz = ac.trades.filter(x => x.by !== 'Arb' && x.pnl != null).reduce((t, x) => t + +x.pnl, 0); return tile('Realized P/L (you + Gary)', money(rz), col(rz)); })()}</div>
     ${renderSummaryPanel(S.summary)}
     <div class="tabs" id="ownerTabs" style="margin:16px 0 0">${[['all','All'],['Gary','Gary'],['Amos','You']].map(([k,l]) => `<button class="tab" data-owner="${k}" aria-pressed="${filt===k}">${l}</button>`).join('')}</div>
-    ${fold('daily', 'Daily profit', null, `<div class="raised pad" style="margin-top:18px">${dailyBars(ac.trades)}</div>`, false)}${fold('chart', 'Profit over time', null, `<div class="raised pad" style="margin-top:18px">${plChart(ac.trades)}</div>`, true)}${fold('hist', 'History', ac.trades.filter(x => filt==='all' || x.by===filt).length, `<div class="raised pad scroll" style="margin-top:18px"><div class="sub" style="margin-top:0">${filt==='all' ? 'everyone' : filt === 'Gary' ? "Gary's picks" : 'My picks'}</div>${histSum(ac.trades.filter(x => filt==='all' || x.by===filt))}<table><thead><tr><th>When</th><th>Market</th><th>Type</th><th>Price</th><th>Qty</th><th>Realized P/L</th></tr></thead><tbody>
+    ${fold('daily', 'Daily profit', null, `<div class="raised pad" style="margin-top:18px">${dailyBars(ac.trades.filter(x => x.by !== 'Arb'))}</div>`, false)}${fold('chart', 'Profit over time', null, `<div class="raised pad" style="margin-top:18px">${plChart(ac.trades.filter(x => x.by !== 'Arb'))}</div>`, true)}${fold('hist', 'History', ac.trades.filter(x => filt==='all' || x.by===filt).length, `<div class="raised pad scroll" style="margin-top:18px"><div class="sub" style="margin-top:0">${filt==='all' ? 'everyone' : filt === 'Gary' ? "Gary's picks" : 'My picks'}</div>${histSum(ac.trades.filter(x => filt==='all' || x.by===filt))}<table><thead><tr><th>When</th><th>Market</th><th>Type</th><th>Price</th><th>Qty</th><th>Realized P/L</th></tr></thead><tbody>
     ${ac.trades.filter(x => filt==='all' || x.by===filt).slice(0, 60).map(x => `<tr><td>${x.time ? new Date(x.time).toLocaleString([], {month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}) : '–'}</td><td style="text-align:left">${esc(x.label)}${ownBadge(x.by)} <span class="muted small">${esc(x.game)}</span></td><td>${x.kind === 'trade' ? 'Trade' : 'Settled'}</td><td>${x.price != null ? cents(x.price) : '–'}</td><td>${x.qty ? Math.round(x.qty) : '–'}</td><td style="color:${x.pnl == null || x.pnl === 0 ? 'var(--dim)' : x.pnl > 0 ? 'var(--mint)' : 'var(--coral)'}">${x.pnl != null ? money(x.pnl) : '–'}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">No trades for this filter yet.</td></tr>'}
     </tbody></table></div>`, false)}</section>`;
   const settingsHtml = `<section><div class="sh"><h2>⚙️ Settings</h2><p>Health, accounts, your betting rules, alerts and access.</p></div></section>

@@ -100,7 +100,7 @@ function liveSummary() {
     recent: readLive().slice(-20).reverse(), halted: halted(),
     // every live attempt, oldest first, for the Arb tab's performance chart
     history: readLive().map(x => ({ t: x.t, day: x.day, label: x.label, kind: x.kind || 'game', status: x.status, cost: +((x.yCost || 0) + (x.nCost || 0) + (x.fees || 0)).toFixed(2),
-      profit: x.status === 'locked' && x.settled ? +(x.profit || 0) : 0, pending: x.status === 'locked' && !x.settled ? +(x.profit || 0) : 0, loss: +(x.loss || 0), settled: !!x.settled, result: x.result || null })) };
+      profit: x.status === 'locked' && x.settled ? +(x.profit || 0) : 0, pending: x.status === 'locked' && !x.settled ? +(x.profit || 0) : 0, loss: -Math.abs(+(x.loss || 0)), settled: !!x.settled, result: x.result || null })) };
 }
 
 // ---------- the trade ----------
