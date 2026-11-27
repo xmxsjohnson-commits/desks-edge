@@ -59,7 +59,17 @@ function parseSuffix(eventTicker) {
 }
 const shiftDate = (d, n) => new Date(Date.parse(d + 'T12:00:00Z') + n * 864e5).toISOString().slice(0, 10);
 
+// Both teams must appear in the other exchange's event title. Princeton vs UNC Wilmington must never pair with Princeton vs St. Thomas.
+const GENERIC = new Set(['the','state','st','univ','university','college','of','and','fc','sc','cf','club','city','united','mn']);
+function teamsMatch(kTitle, pTitle) {
+  const teams = String(kTitle || '').replace(/\(.*?\)/g, ' ').split(/\s+(?:vs\.?|at|@|v)\s+/i).map(t => t.toLowerCase().match(/[a-z]{3,}/g) || []);
+  if (teams.length !== 2) return false;
+  const p = ' ' + String(pTitle || '').toLowerCase().replace(/[^a-z]+/g, ' ') + ' ';
+  return teams.every(ws => { const d = ws.filter(w => !GENERIC.has(w)); return (d.length ? d : ws).some(w => p.includes(' ' + w + ' ')); });
+}
+
 // ---------- find the Polymarket event for a Kalshi game ----------
+const FALLBACK_SLUGS = new Set(); // slugs found by name search (not built from Kalshi's team codes) get a strict both-teams check
 const pmSlugCache = new Map(); // kalshi event -> { slug|null, t }
 async function findPmEvent(kev, L, info) {
   const c = pmSlugCache.get(kev.event_ticker);
@@ -79,8 +89,8 @@ async function findPmEvent(kev, L, info) {
     const q = String(kev.title || '').replace(/\(.*?\)|[^A-Za-z ]/g, ' ').replace(/\bvs\b|\bat\b/gi, ' ').replace(/\s+/g, ' ').trim();
     const r = await get('p', `/v1/search?query=${encodeURIComponent(q)}&limit=20`).catch(() => null);
     const days = [info.date, shiftDate(info.date, -1), shiftDate(info.date, 1)];
-    const hit = (r?.events || []).find(e => String(e.slug).startsWith(L.lg + '-') && days.some(d => String(e.slug).endsWith(d)) && !e.closed);
-    slug = hit ? hit.slug : null;
+    const hit = (r?.events || []).find(e => String(e.slug).startsWith(L.lg + '-') && days.some(d => String(e.slug).endsWith(d)) && !e.closed && teamsMatch(kev.title, e.title));
+    slug = hit ? hit.slug : null; if (slug) FALLBACK_SLUGS.add(slug);
   }
   pmSlugCache.set(kev.event_ticker, { slug, t: Date.now() });
   return slug;
@@ -120,6 +130,7 @@ async function scanGame(kev, series, L, info, out) {
   if (!slug) { out.unmatched.push(`${L.name}: ${kev.title}`); return; }
   const [km, pe] = await Promise.all([get('k', `/markets?event_ticker=${kev.event_ticker}&limit=50`), get('p', '/v1/events/slug/' + slug)]);
   const ev = pe?.event || pe; if (!ev) return;
+  if (FALLBACK_SLUGS.has(slug) && !teamsMatch(kev.title, ev.title || '')) { out.unmatched.push(`${L.name}: ${kev.title} (Polymarket event "${ev.title || slug}" is a different game)`); pmSlugCache.set(kev.event_ticker, { slug: null, t: Date.now() }); return; }
   const pms = (ev.markets || []).filter(m => m.active !== false && !m.closed && !m.hidden);
   const game = `${L.name}: ${kev.title}`, start = ev.startTime || pms[0]?.gameStartTime || null;
   out.games.push({ league: L.name, title: kev.title, kalshi: kev.event_ticker, pm: slug, start });
@@ -338,4 +349,4 @@ async function main() {
   }
 }
 if (require.main === module) main();
-module.exports = { cycle, futuresCycle, parseSuffix, compare, pmQuote, kQuote, lk };
+module.exports = { teamsMatch, cycle, futuresCycle, parseSuffix, compare, pmQuote, kQuote, lk };

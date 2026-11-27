@@ -616,7 +616,7 @@ async function buildPicks(force) {
   let picksView = null;
   if (B.config().viewerMode) { const base = String(B.config().garyOrdersUrl || '').replace(/\/api\/gary-orders.*$/, '');
     if (/^https?:\/\//.test(base) && (force || Date.now() - PROD_PICKS.t > 60e3 || !PROD_PICKS.v)) {
-      try { const r = await fetch(base + '/api/picks', { signal: AbortSignal.timeout(PROD_PICKS.v ? 4000 : 8000) }); if (r.ok) { const j = await r.json(); delete j.account; delete j.limits; delete j.books; delete j.updated; PROD_PICKS = { t: Date.now(), v: { ...j, source: 'prod' } }; PICKS_PROXY = { ok: true, t: Date.now() }; } else PICKS_PROXY = { ok: false, t: Date.now(), error: 'HTTP ' + r.status }; }
+      try { const r = await fetch(base + '/api/picks', { signal: AbortSignal.timeout(PROD_PICKS.v ? 10000 : 15000) }); if (r.ok) { const j = await r.json(); delete j.account; delete j.limits; delete j.books; delete j.updated; PROD_PICKS = { t: Date.now(), v: { ...j, source: 'prod' } }; PICKS_PROXY = { ok: true, t: Date.now() }; } else PICKS_PROXY = { ok: false, t: Date.now(), error: 'HTTP ' + r.status }; }
       catch (e) { PICKS_PROXY = { ok: false, t: Date.now(), error: e.message }; PROD_PICKS.t = Date.now(); } }
     picksView = PROD_PICKS.v ? { ...PROD_PICKS.v, ...(PICKS_PROXY?.ok === false ? { stale: true } : {}) } : null; }
   const out = { ...(picksView || PK.summary({ excludeSlugs: amosSlugs })), limits: ACC.limits(), books: B.status(), account, updated: Date.now() };
@@ -1038,7 +1038,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (u.pathname === '/api/bet-context') { let L = []; try { L = JSON.parse(fs.readFileSync(BETLOG, 'utf8')); } catch {} return send(200, { bets: L.map(x => ({ ...x, by: OWNER.ownerOfOrder({ id: x.orderId, slug: x.slug }) })) }); }
     if (u.pathname === '/api/gary-orders') return send(200, OWNER.loadGaryOrders());
-    if (u.pathname === '/api/health') { const W = require('./watchdog'); if (u.searchParams.has('now')) await W.once({ account: () => accountView(), garySync: () => GARY_SYNC, picksProxy: () => PICKS_PROXY, gameWindow: () => !!pollState.fast, garyStatus: async () => { const base = String(B.config().garyOrdersUrl || '').replace(/\/api\/gary-orders.*$/, ''); const r = await fetch(base + '/api/autobet-status', { signal: AbortSignal.timeout(6000) }); if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); } }).catch(() => {}); return send(200, W.state); }
+    if (u.pathname === '/api/health') { const W = require('./watchdog'); if (u.searchParams.has('now')) await W.once({ account: () => accountView(), garySync: () => GARY_SYNC, picksProxy: () => PICKS_PROXY, gameWindow: () => !!pollState.fast, garyStatus: async () => { const base = String(B.config().garyOrdersUrl || '').replace(/\/api\/gary-orders.*$/, ''); const r = await fetch(base + '/api/autobet-status', { signal: AbortSignal.timeout(15000) }); if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); } }).catch(() => {}); return send(200, W.state); }
     if (u.pathname === '/api/gary-sync') return send(200, GARY_SYNC || { ok: null, note: 'no sync attempted (garyOrdersUrl unset or not run yet)' });
     if (u.pathname === '/api/summary') return send(200, await summaryView(u.searchParams.has('refresh')));
     if (u.pathname === '/api/test-alert' && req.method === 'POST') { await notify({ player: 'Test alert', stat: 'it works', line: '', side: 'yes', entry: 0.5, pWin: 0.6, score: 99, game: "Desk's Edge" }); return send(200, { ok: true }); }
@@ -1054,7 +1054,7 @@ server.listen(PORT, () => {
   NBA.setHeld(heldMap); NBA.loop().catch(e => console.warn('[nba]', e.message));
   require('./watchdog').start({ account: () => accountView(), garySync: () => GARY_SYNC, picksProxy: () => PICKS_PROXY, gameWindow: () => !!pollState.fast,
     garyStatus: async () => { const base = String(B.config().garyOrdersUrl || '').replace(/\/api\/gary-orders.*$/, ''); if (!/^https?:\/\//.test(base)) return null;
-      const r = await fetch(base + '/api/autobet-status', { signal: AbortSignal.timeout(6000) }); if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); } });
+      const r = await fetch(base + '/api/autobet-status', { signal: AbortSignal.timeout(15000) }); if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); } });
   startArbBot();
   if (ACC.creds().keyId) { ACC.reconcileSpend().catch(e => console.warn('[spend]', e.message)); ACC.reconcileExits().catch(e => console.warn('[exit]', e.message)); }
 });
@@ -1095,11 +1095,12 @@ function logBetContext(r, remote) {
   } catch (e) { console.warn('[betlog]', e.message); }
 }
 let GARY_SYNC = null;
+{ let last = Date.now(); setInterval(() => { const lag = Date.now() - last - 1000; if (lag > 1500) console.warn(`[lag] ${new Date().toLocaleTimeString('en-US',{timeZone:'America/Chicago'})} event loop blocked ${(lag/1000).toFixed(1)}s`); last = Date.now(); }, 1000).unref(); }
 async function syncGaryOrders() {
   const url = String(B.config().garyOrdersUrl || '').trim();
   if (!/^https?:\/\//i.test(url)) return;
   try {
-    const r = await fetch(url, { signal: AbortSignal.timeout(10000) });
+    const r = await fetch(url, { signal: AbortSignal.timeout(20000) });
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const j = await r.json();
     if (!j || !Array.isArray(j.orders)) throw new Error('bad payload');
