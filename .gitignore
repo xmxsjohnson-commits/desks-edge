@@ -11,3 +11,10 @@ backup-*/
 *.log
 node_modules/
 .DS_Store
+# config backups and key material (hold secrets)
+config.json.bak-*
+config*.bak*
+*.bak-*
+*.bak
+*.key
+.env*
