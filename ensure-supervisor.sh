@@ -1,8 +1,11 @@
 #!/bin/bash
 # Start supervise-edge.sh if it is not already running; otherwise leave it.
-# Also verify board, autobet, and Tailscale (Self.Online=true). If Tailscale is
-# offline or tailscaled is not responding, stop its pid so the supervisor loop
-# restarts it (re-applies serve). Never write supervise-restarts.log.
+# Also verify board, autobet, and that tailscaled is running. This script does
+# NOT restart a live tailscaled on Self.Online=false or a single failed
+# /api/health probe — supervise-edge.sh owns the 3x60s probe counter and
+# process-dead restarts. If serve mapping is missing while tailscaled is
+# running, re-apply `tailscale serve --bg` without restarting tailscaled.
+# Never write supervise-restarts.log.
 # Relies on flock at /workspace/nfl-live/supervise-edge.lock so a second
 # launch can never create two supervisors (the second exits immediately).
 set -u
@@ -19,10 +22,11 @@ TS_PIDFILE="$TS_DIR/tailscaled.pid"
 KEEPALIVE="$ROOT/keepalive-5m.sh"
 KEEPALIVE_PIDFILE="$ROOT/keepalive-5m.pid"
 KEEPALIVE_LOG="$ROOT/keepalive-5m.log"
-ENSURE_LOCK="$ROOT/ensure-supervisor.lock"
+ENSURE_LOCK="$ROOT/ensure-supervisor.runlock"
 
 # One health-check at a time (the 5-min loop, an hourly routine, and a
-# manual run must not all bounce tailscaled together).
+# manual run must not race). This lock is only for ensure-supervisor itself;
+# it must not bounce tailscaled.
 exec 7>"$ENSURE_LOCK"
 if ! flock -n 7; then
   echo "ensure-supervisor already in progress"
@@ -72,29 +76,27 @@ autobet_ok() {
   return 1
 }
 
-# Prints "state online" (e.g. "Running true") or nothing on failure. Never prints raw JSON.
-ts_state() {
-  local json parsed
+ts_cli() {
+  timeout 10 "$TS_CLI" --socket="$TS_SOCK" "$@"
+}
+
+ts_serve_ok() {
+  local status
   if [[ ! -x "$TS_CLI" ]] || [[ ! -S "$TS_SOCK" ]]; then
     return 1
   fi
-  json=$(timeout 10 "$TS_CLI" --socket="$TS_SOCK" status --json 2>/dev/null) || true
-  if [[ -z "${json:-}" ]]; then
-    return 1
-  fi
-  parsed=$(printf '%s' "$json" | jq -r '[.BackendState // "unknown", (if .Self.Online == true then "true" else "false" end)] | join(" ")' 2>/dev/null) || true
-  if [[ -z "${parsed:-}" ]]; then
-    return 1
-  fi
-  printf '%s\n' "$parsed"
+  status=$(ts_cli serve status 2>/dev/null || true)
+  echo "$status" | grep -q 'proxy http://127.0.0.1:8787'
 }
 
-ts_online() {
-  local parsed state online
-  parsed=$(ts_state) || return 1
-  state=${parsed%% *}
-  online=${parsed#* }
-  [[ "$state" == "Running" && "$online" == "true" ]]
+# Live tailnet HTTP probe via userspace SOCKS so MagicDNS is resolved by
+# tailscaled, not the OS. Do not use a trailing-dot FQDN — serve returns 404 for it.
+# Used for status only. A failed probe here must NEVER restart tailscaled.
+TS_HEALTH_URL="http://nfl-edge-board.tail365470.ts.net/api/health"
+ts_tailnet_http_ok() {
+  local code
+  code=$(curl -sS -m 5 --socks5-hostname 127.0.0.1:1055 -o /dev/null -w '%{http_code}' "$TS_HEALTH_URL" 2>/dev/null || true)
+  [[ "$code" == "200" ]]
 }
 
 find_tailscaled_pid() {
@@ -113,32 +115,16 @@ find_tailscaled_pid() {
   return 1
 }
 
-# Stop the supervisor-owned tailscaled so supervise-edge.sh starts it again.
-restart_tailscale_via_supervisor() {
-  local pid _
-  pid=$(find_tailscaled_pid || true)
-  if [[ -n "${pid:-}" ]]; then
-    kill -CONT "$pid" 2>/dev/null || true
-    kill -TERM "$pid" 2>/dev/null || true
-    for _ in 1 2 3 4 5; do
-      kill -0 "$pid" 2>/dev/null || break
-      sleep 1
-    done
-    if kill -0 "$pid" 2>/dev/null; then
-      kill -KILL "$pid" 2>/dev/null || true
-      sleep 0.5
-    fi
+# Re-apply serve if missing. Never restart a live tailscaled from this script.
+ensure_serve_only() {
+  if [[ ! -x "$TS_CLI" ]] || [[ ! -S "$TS_SOCK" ]]; then
+    return 1
   fi
-  rm -f "$TS_PIDFILE"
-  # Wait for the supervisor loop (~10s) to restart tailscaled and for Online=true.
-  local i
-  for i in $(seq 1 30); do
-    sleep 1
-    if ts_online; then
-      return 0
-    fi
-  done
-  return 1
+  if ts_serve_ok; then
+    return 0
+  fi
+  echo "tailscale serve missing; re-applying (no tailscaled restart)"
+  timeout 15 ts_cli serve --bg --http=80 --yes http://127.0.0.1:8787 >/dev/null 2>&1 || true
 }
 
 ensure_keepalive_5m() {
@@ -164,7 +150,7 @@ ensure_keepalive_5m() {
 if pid=$(is_running); then
   :
 else
-  nohup setsid bash "$SCRIPT" >> "$NOHUP_LOG" 2>&1 &
+  nohup setsid bash "$SCRIPT" >> "$NOHUP_LOG" 2>&1 7>&- &
   i=0
   while (( i < 20 )); do
     sleep 0.2
@@ -190,10 +176,11 @@ if ! autobet_ok; then
   sleep 12
 fi
 
-# Tailscale: restart via supervisor if Self.Online is not true or the daemon is unresponsive.
-if ! ts_online; then
-  restart_tailscale_via_supervisor || true
-  restarted+=("tailscale")
+# Tailscale: never restart a live tailscaled here (not on Self.Online=false,
+# not on a single failed probe). If the process is dead, supervise-edge.sh
+# will start it on its next loop. If serve is missing, re-apply serve only.
+if find_tailscaled_pid >/dev/null; then
+  ensure_serve_only || true
 fi
 
 ensure_keepalive_5m || true
@@ -202,17 +189,28 @@ ensure_keepalive_5m || true
 sup_pid=$(is_running || true)
 if server_health_ok; then server_s=up; else server_s=down; fi
 if autobet_ok; then autobet_s=up; else autobet_s=down; fi
-if ts_online; then ts_s=Online; else ts_s=Offline; fi
+if tpid=$(find_tailscaled_pid); then
+  if ts_tailnet_http_ok; then
+    ts_s=up
+  else
+    ts_s=up-probe-pending
+  fi
+else
+  tpid=
+  ts_s=down
+fi
 
 if (( ${#restarted[@]} )); then
   IFS=', '
-  echo "restarted: ${restarted[*]} (supervisor=${sup_pid:-none} server=$server_s autobet=$autobet_s tailscale=$ts_s)"
+  echo "restarted: ${restarted[*]} (supervisor=${sup_pid:-none} server=$server_s autobet=$autobet_s tailscale=$ts_s pid=${tpid:-none})"
   unset IFS
 else
-  echo "already running (supervisor=${sup_pid:-none} server=$server_s autobet=$autobet_s tailscale=$ts_s)"
+  echo "already running (supervisor=${sup_pid:-none} server=$server_s autobet=$autobet_s tailscale=$ts_s pid=${tpid:-none})"
 fi
 
-if [[ -n "${sup_pid:-}" && "$server_s" == "up" && "$ts_s" == "Online" ]]; then
+# Exit 0 when supervisor and server are up and tailscaled is running.
+# Self.Online=false or a single probe flake does not fail this script.
+if [[ -n "${sup_pid:-}" && "$server_s" == "up" && "$ts_s" != "down" ]]; then
   exit 0
 fi
 exit 1
