@@ -368,6 +368,8 @@ function marketIndex() {
 }
 
 // ---------- pick log + grading (tracking mode) ----------
+// Grade from Polymarket market resolution first (YES [1,0] / NO [0,1]).
+// Box-score is fallback only. Void only when Polymarket voids or cancels the market.
 function loadPicks() { try { return JSON.parse(fs.readFileSync(PICKS, 'utf8')); } catch { return []; } }
 function savePicks(a) { fs.writeFileSync(PICKS, JSON.stringify(a)); }
 function logPicks(d) {
@@ -378,24 +380,272 @@ function logPicks(d) {
   if (n) savePicks(P);
   return n;
 }
-function gradePicks(d) {
-  if (d.meta.state !== 'post') return 0;
-  const P = loadPicks(); let n = 0;
-  for (const r of P) { if (r.gid !== d.meta.id || r.result) continue;
-    const pl = d.players.find(p => p.id === r.pid || normName(p.name) === normName(r.player)); const v = pl?.stats?.[r.stat];
-    if (v == null) { r.result = 'void'; n++; continue; }
-    const hit = v >= r.line, win = r.side === 'yes' ? hit : !hit; const fee = 0.07 * r.entry * (1 - r.entry);
-    Object.assign(r, { final: v, result: win ? 'win' : 'loss', profit: win ? (1 - r.entry - fee) / r.entry : -(1 + fee / r.entry), gradedAt: Date.now() }); n++; }
+
+function chicagoDay(t) {
+  const d = t instanceof Date ? t : new Date(t || Date.now());
+  if (Number.isNaN(d.getTime())) {
+    const s = String(t || '');
+    return s.length >= 10 ? s.slice(0, 10) : null;
+  }
+  return d.toLocaleDateString('en-CA', { timeZone: 'America/Chicago' });
+}
+function pickDay(p) {
+  return chicagoDay(p && p.date) || chicagoDay(p && p.t) || null;
+}
+
+// A pick still needs a grade if it has none, or was voided only because a box-score lookup missed.
+// Confirmed Polymarket voids (gradeSource=polymarket) stay void.
+function needsGrade(p) {
+  if (!p) return false;
+  if (p.result == null || p.result === '') return true;
+  if (p.result === 'void' && p.gradeSource !== 'polymarket') return true;
+  return false;
+}
+
+function parseJsonArr(v) {
+  if (Array.isArray(v)) return v;
+  if (typeof v === 'string') { try { const a = JSON.parse(v); return Array.isArray(a) ? a : null; } catch { return null; } }
+  return null;
+}
+
+// Parse a Polymarket US market object into a grade resolution.
+// Void only when Polymarket itself voided/canceled the market, or resolved to a non-binary last-fair payout.
+function parsePmResolution(market) {
+  if (!market || typeof market !== 'object') return { state: 'unknown' };
+  const status = String(market.status || market.marketStatus || '').toUpperCase();
+  if (/VOID|CANCELLED|CANCELED|INVALID|REFUNDED/.test(status)) {
+    return { state: 'void', status, reason: 'polymarket voided or canceled the market' };
+  }
+  const resolved = status === 'MARKET_STATUS_RESOLVED' || market.resolved === true;
+  if (!resolved) {
+    if (status === 'MARKET_STATUS_RESOLVING') return { state: 'pending', status };
+    return { state: 'unresolved', status: status || null };
+  }
+  const prices = parseJsonArr(market.outcomePrices);
+  if (!prices || prices.length < 2) return { state: 'pending', status, reason: 'resolved but outcomePrices missing' };
+  const nums = prices.map(x => +x);
+  if (!nums.every(Number.isFinite)) return { state: 'pending', status, reason: 'resolved but outcomePrices not numeric' };
+  const outcomes = parseJsonArr(market.outcomes) || ['Yes', 'No'];
+  const labels = outcomes.map(x => String(x).toLowerCase());
+  let yi = labels.findIndex(x => x === 'yes');
+  let ni = labels.findIndex(x => x === 'no');
+  if (yi < 0) yi = 0;
+  if (ni < 0) ni = 1;
+  const yp = nums[yi], np = nums[ni];
+  if (yp >= 0.99 && np <= 0.01) return { state: 'resolved', winner: 'yes', status, prices: nums };
+  if (np >= 0.99 && yp <= 0.01) return { state: 'resolved', winner: 'no', status, prices: nums };
+  return { state: 'void', status, prices: nums, reason: 'polymarket resolved to last fair / non-binary payout' };
+}
+
+function eventSlugFromPick(p) {
+  const s = String((p && p.slug) || '');
+  const m = s.match(/(?:^|-)((?:nfl|nba)-[a-z0-9]+-[a-z0-9]+-\d{4}-\d{2}-\d{2})/i);
+  return m ? m[1].toLowerCase() : null;
+}
+
+async function fetchEventMarkets(eventSlug) {
+  const j = await pm(`/v1/events/slug/${encodeURIComponent(eventSlug)}`);
+  return (j.event && j.event.markets) || j.markets || [];
+}
+
+async function fetchMarketBySlug(slug) {
+  const j = await pm(`/v1/markets?slug=${encodeURIComponent(slug)}`);
+  return (j.markets || [])[0] || null;
+}
+
+function findBoxPlayer(players, pick) {
+  const list = players || [];
+  if (pick && pick.pid != null) {
+    const hit = list.find(p => p && p.id != null && String(p.id) === String(pick.pid));
+    if (hit) return hit;
+  }
+  const want = normName(pick && pick.player);
+  if (!want) return null;
+  return list.find(p => p && (normName(p.name) === want || normName(p.short) === want)) || null;
+}
+
+// Same per-contract fee/ROI formula already used by the NBA pick log:
+// fee = 0.07 * entry * (1 - entry); win (1 - entry - fee) / entry; loss -(1 + fee / entry).
+function setWinLoss(p, won, extra) {
+  const entry = +p.entry;
+  const feeAmt = Number.isFinite(entry) ? 0.07 * entry * (1 - entry) : 0;
+  p.result = won ? 'win' : 'loss';
+  p.profit = Number.isFinite(entry) && entry > 0
+    ? (won ? (1 - entry - feeAmt) / entry : -(1 + feeAmt / entry))
+    : 0;
+  p.gradedAt = Date.now();
+  Object.assign(p, extra || {});
+}
+
+function applyResolution(p, res, boxPlayer) {
+  if (res && res.state === 'resolved' && (res.winner === 'yes' || res.winner === 'no')) {
+    const won = p.side === res.winner;
+    setWinLoss(p, won, { gradeSource: 'polymarket', pmWinner: res.winner, pmStatus: res.status || 'MARKET_STATUS_RESOLVED' });
+    if (boxPlayer && p.stat && boxPlayer.stats && boxPlayer.stats[p.stat] != null) p.final = boxPlayer.stats[p.stat];
+    return 'polymarket';
+  }
+  if (res && res.state === 'void') {
+    p.result = 'void';
+    p.profit = 0;
+    p.gradeSource = 'polymarket';
+    p.pmWinner = 'void';
+    p.pmStatus = res.status || null;
+    p.gradedAt = Date.now();
+    return 'polymarket-void';
+  }
+  if (boxPlayer) {
+    const v = boxPlayer.stats?.[p.stat];
+    if (v != null) {
+      const hit = v >= p.line, won = p.side === 'yes' ? hit : !hit;
+      setWinLoss(p, won, { final: v, gradeSource: 'boxscore' });
+      return 'boxscore';
+    }
+  }
+  // Never void just because the box-score lookup missed. Leave pending so a later PM resolve can grade it.
+  if (p.result === 'void' && p.gradeSource !== 'polymarket') {
+    p.result = null;
+    p.profit = null;
+    p.final = null;
+  }
+  return 'pending';
+}
+
+function resolutionFromState(st) {
+  if (!st) return null;
+  if (st.resolution && st.resolution.state) return st.resolution;
+  return parsePmResolution(st);
+}
+
+async function fetchResolutions(pickList, detail) {
+  const out = {};
+  const state = (detail && detail.market && detail.market.marketState) || (detail && detail.marketState) || {};
+  for (const p of pickList) {
+    if (!p || !p.slug) continue;
+    const res = resolutionFromState(state[p.slug]);
+    if (res && (res.state === 'resolved' || res.state === 'void')) out[p.slug] = res;
+  }
+  const missing = pickList.filter(p => p && p.slug && !out[p.slug]);
+  const byEvent = new Map();
+  for (const p of missing) {
+    const ev = (detail && detail.market && detail.market.event && detail.market.event.slug)
+      || (detail && detail.event && detail.event.slug)
+      || eventSlugFromPick(p);
+    if (!ev) continue;
+    if (!byEvent.has(ev)) byEvent.set(ev, []);
+    byEvent.get(ev).push(p);
+  }
+  for (const [ev, group] of byEvent) {
+    try {
+      const markets = await fetchEventMarkets(ev);
+      for (const m of markets) {
+        const res = parsePmResolution(m);
+        if (m && m.slug) out[m.slug] = res;
+      }
+    } catch (e) {
+      console.warn('[nba] event resolve failed', ev, e.message);
+    }
+  }
+  const still = missing.filter(p => !out[p.slug] || (out[p.slug].state !== 'resolved' && out[p.slug].state !== 'void'));
+  for (const p of still) {
+    try {
+      const m = await fetchMarketBySlug(p.slug);
+      if (m) out[p.slug] = parsePmResolution(m);
+    } catch (e) {
+      console.warn('[nba] market resolve failed', p.slug, e.message);
+    }
+  }
+  return out;
+}
+
+async function fetchBoxPlayers(gid) {
+  const espnId = String(gid).replace(/^nba-/, '');
+  const sum = await summary(espnId);
+  return [...parseBox(sum).values()];
+}
+
+async function gradePicks(d) {
+  if (!d || !d.meta || d.meta.state !== 'post') return 0;
+  const P = loadPicks();
+  const pending = P.filter(r => r.gid === d.meta.id && needsGrade(r));
+  if (!pending.length) return 0;
+  let resolutions = {};
+  try { resolutions = await fetchResolutions(pending, d); } catch (e) { console.warn('[nba] pm resolve', e.message); }
+  let n = 0;
+  for (const r of pending) {
+    const prev = r.result;
+    const src = applyResolution(r, resolutions[r.slug], findBoxPlayer(d.players || [], r));
+    if (r.result !== prev || r.gradeSource) n++;
+  }
   if (n) savePicks(P);
   return n;
 }
+
+async function regradeSince(day, opts) {
+  const since = String(day || '2026-11-01');
+  const force = !!(opts && opts.force);
+  const P = (opts && opts.picks) || loadPicks();
+  const targets = P.filter(p => {
+    if (since) {
+      const d = pickDay(p);
+      if (d && d < since) return false;
+    }
+    return force || needsGrade(p);
+  });
+  const byGid = new Map();
+  for (const p of targets) {
+    if (!byGid.has(p.gid)) byGid.set(p.gid, []);
+    byGid.get(p.gid).push(p);
+  }
+  const boxByGid = {};
+  const summary = { considered: targets.length, games: byGid.size, pm: 0, pmVoid: 0, box: 0, pending: 0, errors: [] };
+  for (const [gid, group] of byGid) {
+    let resolutions = {};
+    try { resolutions = await fetchResolutions(group, null); } catch (e) {
+      summary.errors.push(`pm ${gid}: ${e.message}`);
+      console.warn('[nba] regrade pm', gid, e.message);
+    }
+    const needBox = group.some(p => {
+      const res = resolutions[p.slug];
+      if (res && (res.state === 'resolved' || res.state === 'void')) return true; // still useful for final=
+      if (force && p.result !== 'win' && p.result !== 'loss') return true;
+      if (needsGrade(p)) return true;
+      return false;
+    });
+    if (needBox) {
+      try { boxByGid[gid] = await fetchBoxPlayers(gid); } catch (e) {
+        summary.errors.push(`box ${gid}: ${e.message}`);
+        console.warn('[nba] regrade box', gid, e.message);
+        boxByGid[gid] = [];
+      }
+    }
+    for (const p of group) {
+      const res = resolutions[p.slug];
+      const hasPm = res && (res.state === 'resolved' || res.state === 'void');
+      if (!force && p.result && p.result !== 'void' && !hasPm) continue;
+      if (!hasPm && (p.result === 'win' || p.result === 'loss') && force) {
+        // PM unavailable: leave existing win/loss, do not invent a void.
+        summary.pending++;
+        continue;
+      }
+      const src = applyResolution(p, res, findBoxPlayer(boxByGid[gid] || [], p));
+      if (src === 'polymarket') summary.pm++;
+      else if (src === 'polymarket-void') summary.pmVoid++;
+      else if (src === 'boxscore') summary.box++;
+      else summary.pending++;
+    }
+  }
+  if (!opts || opts.flush !== false) savePicks(P);
+  return summary;
+}
+
 function pickSummary() {
   const P = loadPicks(); const g = P.filter(r => r.result === 'win' || r.result === 'loss');
   const grp = f => { const a = g.filter(f); const w = a.filter(r => r.result === 'win').length; return { n: a.length, w, l: a.length - w, roi: a.length ? a.reduce((s, r) => s + r.profit, 0) / a.length : null }; };
   const cl = P.filter(r => r.close != null && r.entryMid != null && !r.live);
   return { picks: P.slice(-300).reverse(), all: grp(() => true), strong: grp(r => r.verdict === 'Strong'), lean: grp(r => r.verdict === 'Lean'), live: grp(r => r.live), pre: grp(r => !r.live),
-    clv: cl.length ? cl.reduce((s, r) => s + (r.close - r.entryMid), 0) / cl.length : null, beat: cl.length ? cl.filter(r => r.close > r.entryMid).length / cl.length : null, open: P.filter(r => !r.result).length };
+    clv: cl.length ? cl.reduce((s, r) => s + (r.close - r.entryMid), 0) / cl.length : null, beat: cl.length ? cl.filter(r => r.close > r.entryMid).length / cl.length : null, open: P.filter(r => !r.result).length, voids: P.filter(r => r.result === 'void').length, total: P.length };
 }
+
 // background: log new Lean/Strong plays for games live or within 3h; grade finished games. Idle otherwise (cheap).
 let loopOn = false;
 async function loop() {
@@ -407,12 +657,23 @@ async function loop() {
       const now = Date.now();
       const hot = games.filter(g => g.state === 'in' || (g.state === 'pre' && new Date(g.date) - now < 3 * 3600e3));
       for (const g of hot) { const d = await gameDetailCached(g.id).catch(() => null); if (d) logPicks(d); }
-      const P = loadPicks(); const ungraded = new Set(P.filter(r => !r.result).map(r => r.gid));
-      for (const g of games.filter(x => x.state === 'post' && ungraded.has(x.id))) { const d = await gameDetail(g.id).catch(() => null); if (d) gradePicks(d); }
+      const P = loadPicks(); const ungraded = new Set(P.filter(needsGrade).map(r => r.gid));
+      for (const g of games.filter(x => x.state === 'post' && ungraded.has(x.id))) { const d = await gameDetail(g.id).catch(() => null); if (d) await gradePicks(d); }
       if (hot.length) wait = 60e3; else { const next = games.filter(g => g.state === 'pre').map(g => new Date(g.date) - 3 * 3600e3 - now).filter(x => x > 0).sort((a, b) => a - b)[0]; if (next) wait = Math.max(60e3, Math.min(wait, next)); }
     } catch (e) { console.warn('[nba loop]', e.message); wait = 60e3; }
     await new Promise(r => setTimeout(r, wait));
   }
 }
 
-module.exports = { scoreboard, gameDetail, gameDetailCached, top, marketIndex, priceAge, setHeld, pickSummary, loop, LABEL, _profile: profile, _pGE: pGE };
+// Occasional catch-up: re-check leftover voids/pending once PM has resolved (games may have left the scoreboard).
+let catchingUp = false;
+setInterval(() => {
+  if (catchingUp) return;
+  const pending = loadPicks().filter(needsGrade);
+  if (!pending.length) return;
+  catchingUp = true;
+  regradeSince('2026-11-01', { force: false }).catch(e => console.warn('[nba] catch-up', e.message)).finally(() => { catchingUp = false; });
+}, 15 * 60e3).unref();
+
+module.exports = { scoreboard, gameDetail, gameDetailCached, top, marketIndex, priceAge, setHeld, pickSummary, loop, LABEL, _profile: profile, _pGE: pGE,
+  regradeSince, needsGrade, parsePmResolution, applyResolution, setWinLoss, findBoxPlayer, fetchResolutions, eventSlugFromPick };
