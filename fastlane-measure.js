@@ -8,9 +8,12 @@ const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'fastmeasure-'));
 for (const f of fs.readdirSync(__dirname)) if (f.endsWith('.js')) fs.copyFileSync(path.join(__dirname, f), path.join(TMP, f));
 fs.mkdirSync(path.join(TMP, 'data'));
 fs.writeFileSync(path.join(TMP, 'config.json'), JSON.stringify({ arb: { notify: false, futures: false, brackets: false, exec: { mode: 'off' } } }));
-// count every response status per exchange (429s especially); read-only GETs only
-const CNT = { k: { n: 0, r429: 0 }, p: { n: 0, r429: 0 } }, _fetch = globalThis.fetch;
-globalThis.fetch = async (u, o) => { const w = String(u).includes('kalshi') ? 'k' : 'p', r = await _fetch(u, o); CNT[w].n++; if (r.status === 429) CNT[w].r429++; return r; };
+// count every response per exchange AND per lane (fast = the fast lane's batch/bbo/ticker reads; everything else = the slow scan / live lane), 429s especially. Read-only GETs only.
+const mkc = () => ({ k: { slow: { n: 0, r429: 0 }, fast: { n: 0, r429: 0 } }, p: { slow: { n: 0, r429: 0 }, fast: { n: 0, r429: 0 } } });
+let CNT = mkc(); const _fetch = globalThis.fetch;
+globalThis.fetch = async (u, o) => { const s = String(u), w = s.includes('kalshi') ? 'k' : 'p', lane = (w === 'k' ? /\/markets\?tickers=|\/markets\/[^/?]+$/ : /\/v1\/markets\?slug=|\/bbo$/).test(s) ? 'fast' : 'slow';
+  const r = await _fetch(u, o); CNT[w][lane].n++; if (r.status === 429) CNT[w][lane].r429++; return r; };
+const fmt = c => ['k', 'p'].map(w => `${w === 'k' ? 'Kalshi' : 'Polymarket'} ${c[w].slow.n + c[w].fast.n} req / ${c[w].slow.r429 + c[w].fast.r429} 429s (slow lane ${c[w].slow.n}/${c[w].slow.r429}, fast lane ${c[w].fast.n}/${c[w].fast.r429})`).join('; ');
 const BOT = require(path.join(TMP, 'arb-bot.js')), FAST = require(path.join(TMP, 'arb-fast.js'));
 const N = +process.argv[2] || 5;
 (async () => {
@@ -19,6 +22,13 @@ const N = +process.argv[2] || 5;
   const times = [];
   for (let i = 0; i < N; i++) { t = Date.now(); const r = await BOT.fastCycle(); times.push(Date.now() - t);
     console.log(`fast re-quote ${i + 1}: ${times[i]}ms for ${r.list} pairs (${r.quoted} quoted, Kalshi ${r.stats?.kReqs} req, Polymarket ${r.stats?.pReqs} req), ${r.locks} locks`); await new Promise(r => setTimeout(r, 1000)); }
+  console.log(`phase 1 (fast lane alone) requests: ${fmt(CNT)}`); CNT = mkc();
+  // phase 2: the real condition. A second full slow pass with the fast lane running every 4s at the same time.
+  const conc = []; let go = true; const fl = (async () => { while (go) { const t1 = Date.now(); try { const r = await BOT.fastCycle(); conc.push(Date.now() - t1); if (r.paused) conc.pop(); } catch {} await new Promise(r => setTimeout(r, Math.max(250, 4000 - (Date.now() - t1)))); } })();
+  t = Date.now(); await BOT.cycle(); const slow2 = Date.now() - t; go = false; await fl;
+  conc.sort((a, b) => a - b);
+  console.log(`phase 2 (slow pass WITH the fast lane running every 4s): slow pass ${(slow2 / 1000).toFixed(1)}s, ${conc.length} fast cycles during it: median ${conc[Math.floor(conc.length / 2)]}ms, max ${Math.max(...conc)}ms`);
+  console.log(`phase 2 requests: ${fmt(CNT)}`);
   // lock->fire: replay the best live pair with a quote forced into a lock, time from quote receipt to fire() call (hrtime)
   const pairs = FAST.tightList(BOT._state().games.opps?.length ? BOT._state().games.opps : [], 1);
   const lat = []; for (let i = 0; i < 20; i++) { let recv = 0, firedAt = 0;
@@ -29,7 +39,7 @@ const N = +process.argv[2] || 5;
   lat.sort((a, b) => a - b);
   console.log(`fast re-quote: median ${times.sort((a, b) => a - b)[Math.floor(times.length / 2)]}ms, max ${Math.max(...times)}ms`);
   console.log(`lock->fire (quote received -> execution call), ${lat.length} replays: median ${lat[Math.floor(lat.length / 2)].toFixed(3)}ms, max ${lat[lat.length - 1].toFixed(3)}ms`);
-  console.log(`limiter peaks (req in any 1s): Kalshi ${FAST.maxPerWindow(BOT.LIM.k.log)}, Polymarket ${FAST.maxPerWindow(BOT.LIM.p.log)}`);
-  console.log(`requests / 429s: Kalshi ${CNT.k.n} / ${CNT.k.r429}, Polymarket ${CNT.p.n} / ${CNT.p.r429}; unmatched in slow pass: ${(st.unmatched || []).length}`);
+  console.log(`limiter peaks (req in any 1s): live lane Kalshi ${FAST.maxPerWindow(BOT.LIM.k.log)}, Polymarket ${FAST.maxPerWindow(BOT.LIM.p.log)}; fast lane Kalshi ${FAST.maxPerWindow(BOT.LIMF.k.log)}, Polymarket ${FAST.maxPerWindow(BOT.LIMF.p.log)}; both lanes together Kalshi ${FAST.maxPerWindow([...BOT.LIM.k.log, ...BOT.LIMF.k.log])}, Polymarket ${FAST.maxPerWindow([...BOT.LIM.p.log, ...BOT.LIMF.p.log])}`);
+  console.log(`unmatched in slow pass: ${(BOT._state().games.unmatched || []).length}`);
   fs.rmSync(TMP, { recursive: true, force: true }); process.exit(0);
 })().catch(e => { console.error(e); process.exit(1); });
