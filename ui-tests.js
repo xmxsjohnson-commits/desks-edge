@@ -14,5 +14,9 @@ T('not provisional: box-score grade of a final game, Polymarket grades, open pic
   assert.strictEqual(UI.isProvisional(null), false); assert.strictEqual(UI.resultLabel({ result: null }), 'open'); assert.strictEqual(UI.resultLabel({ result: 'loss', gradeSource: 'polymarket' }), 'loss'); });
 T('explicit provisional flag wins', () => assert.strictEqual(UI.isProvisional({ result: 'win', gradeSource: 'polymarket', provisional: true }), true));
 
+T('edge: cents from the V2 edge, signed label, tone', () => {
+  assert.strictEqual(UI.edgeCents({ edge2: 0.174 }), 17); assert.strictEqual(UI.edgeLabel({ edge2: 0.174 }), '+17¢ edge'); assert.strictEqual(UI.edgeLabel({ edge2: -0.031 }), '−3¢ edge');
+  assert.strictEqual(UI.edgeLabel({ edge2: 0 }), '+0¢ edge'); assert.strictEqual(UI.edgeTone({ edge2: 0.15 }), 'g'); assert.strictEqual(UI.edgeTone({ edge2: 0.06 }), 'm'); assert.strictEqual(UI.edgeTone({ edge2: -0.02 }), 'z'); });
+T('edge: missing / non-numeric edge2 gives null (card falls back to the score ring)', () => { for (const t of [{}, { edge2: null }, { edge2: 'x' }, { edge2: NaN }, null]) { assert.strictEqual(UI.edgeCents(t), null); assert.strictEqual(UI.edgeLabel(t), null); } });
 //__MORE__
 console.log(`\n${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);

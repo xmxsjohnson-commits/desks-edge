@@ -343,6 +343,8 @@ details.more>summary::after{content:' ▾'}details.more[open]>summary::after{con
 .top h1{letter-spacing:.06em}#main h2{font-size:clamp(18px,4.6vw,24px)}
 .v2pill{display:inline-block;font-size:11px;font-weight:800;padding:2px 8px;border-radius:99px;margin-left:6px;background:rgba(127,127,127,.14);color:var(--mute)}.v2pill.g{background:rgba(47,191,113,.16);color:var(--mint)}.v2pill.z{opacity:.6}
 .pausepill{border:0;border-radius:99px;padding:6px 12px;font-weight:800;font-size:12px;background:rgba(255,69,58,.16);color:#ff453a;cursor:pointer;min-height:32px}
+.edgeLead{width:64px;text-align:center;line-height:1.1}.edgeLead b{display:block;font-size:20px;font-weight:800}.edgeLead span{display:block;font-size:11px;opacity:.7}.edgeLead small{display:block;font-size:10px;opacity:.55;margin-top:2px}
+.edgeLead.g b{color:var(--mint)}.edgeLead.m b{color:var(--amb,#d9a400)}.edgeLead.z b{color:var(--coral)}
 .prov{opacity:.55;font-style:italic}
 </style></head><body>
 <div class="wrap">
@@ -536,9 +538,11 @@ document.addEventListener('click', e => { const b = e.target.closest('.ib[data-t
 const skel = (n = 4) => `<div class="skel-wrap">${'<div class="skel"><i></i><i></i><i></i></div>'.repeat(n)}</div>`;
 function nextGameLine(){ const nx = (S.games || []).filter(g => g.state === 'pre').sort((a, b) => new Date(a.date) - new Date(b.date))[0];
   return nx ? `Next up: <b>${esc(nx.short || '')}</b>, ${new Date(nx.date).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' })}.` : 'No games on the slate yet.'; }
+function edgeLead(t){ const l = UI.edgeLabel(t); if (!l) return ring(t.score); // no V2 edge on this play: keep the old score ring
+  return `<div class="edgeLead ${UI.edgeTone(t)}" title="Calibrated edge: corrected chance − price − fee, per $1 contract"><b>${l.replace(' edge', '')}</b><span>edge</span><small>V1 score ${t.score}</small></div>`; }
 function playCard(t, showGame){
   const k = t.market === 'kalshi', bid = regBet(t);
-  return `<div class="play" role="button" tabindex="0" data-open="${esc(t.gid || S.gid)}" data-p="${esc(t.pid)}">${ring(t.score)}
+  return `<div class="play" role="button" tabindex="0" data-open="${esc(t.gid || S.gid)}" data-p="${esc(t.pid)}">${edgeLead(t)}
     <div><div class="who">${esc(t.player)} <span class="muted small">${esc(t.pos)} · ${esc(t.team)}</span> ${mktTag(t)}</div>
     <div class="what"><span class="side ${t.side}">${t.side.toUpperCase()}</span> ${esc(propText(t))} <span class="vd ${t.verdict}">${t.verdict}</span>${t.s2 != null ? ` <span class="v2pill ${t.s2 >= 40 ? 'g' : t.s2 > 0 ? '' : 'z'}" title="${esc(t.s2why || 'Score v2: corrected chance − price − fee')}">v2 ${t.s2}</span>` : ''}${t.live ? ' <span class="side" style="color:var(--coral)">LIVE</span>' : ''}${t.held ? ` <span class="side" style="color:var(--blue)">YOU HOLD ${Math.round(t.held.qty)} ${t.held.side.toUpperCase()}</span>` : ''}</div>
     <div class="nums big4"><span>Price <b>${cents(t.cost)}</b></span><span>Chance ${tip('chance')} <b>${pct(t.pWin)}</b></span><span>Edge ${tip('edge')} <b style="color:${t.ev>0?'var(--mint)':'var(--coral)'}">${t.ev>0?'+':''}${Math.round(t.ev * 100)}%</b></span>${showGame ? `<span class="gm">${esc(t.game)}</span>` : ''}</div>
