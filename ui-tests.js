@@ -87,5 +87,14 @@ T('provisional date rule: Polymarket never provisional; undated box-score stays 
 T('roi keeps yesterday-and-older box-score history, drops only today unflagged ones', () => {
   const r = UI.roiBuckets([{ ...bx('2026-11-20T19:00:00-06:00'), score: 80, profit: 1 }, { ...bx(new Date().toISOString()), score: 80, profit: 1 }, { ...bx(new Date().toISOString(), { finalGame: true }), score: 80, profit: 1 }]);
   assert.strictEqual(r.total.n, 2); assert.strictEqual(r.provisional, 1); });
+T('roi summary payload (what /api/roi-summary returns) is JSON-safe and flags small at 30', () => {
+  const mk = n => Array.from({ length: n }, (_, i) => ({ score: 82, result: i % 2 ? 'loss' : 'win', profit: i % 2 ? -1 : 1, gradeSource: 'polymarket', sport: 'nba' }));
+  const a = UI.roiBuckets(mk(29)), b = UI.roiBuckets(mk(30)); assert.strictEqual(a.byScore[0].small, true); assert.strictEqual(b.byScore[0].small, false); assert.deepStrictEqual(JSON.parse(JSON.stringify(b)), b);
+  assert.deepStrictEqual(Object.keys(b).sort(), ['bySport', 'byScore', 'provisional', 'total'].sort()); });
+T('wiring: server has a read-only GET /api/roi-summary built on roiBuckets; Results tab uses it, not /api/picks?limit=all', () => {
+  const fs = require('fs'), srv = fs.readFileSync(__dirname + '/server.js', 'utf8'), idx = fs.readFileSync(__dirname + '/index.html', 'utf8');
+  const route = srv.slice(srv.indexOf("u.pathname === '/api/roi-summary'"), srv.indexOf("u.pathname === '/api/roi-summary'") + 700);
+  assert.ok(route.includes("require('./ui-logic').roiBuckets") && !/writeFile|POST|savePicks/.test(route));
+  assert.ok(idx.includes("api('/api/roi-summary')") && !idx.includes('roiPicks') && !/loadRoiPicks[^\n]*limit=all/.test(idx)); });
 //__MORE__
 console.log(`\n${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);

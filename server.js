@@ -951,6 +951,9 @@ const server = http.createServer(async (req, res) => {
     if (u.pathname === '/api/picks' && String(u.searchParams.get('limit') || '').toLowerCase() === 'all') { // full graded log (Gary's box is the logger)
       const v = PICKS_SWR.v || await buildPicks(false), amosSlugs = ((v && v.account && v.account.positions) || []).filter(p => p.by === 'Amos').map(p => p.slug), sport = String(u.searchParams.get('sport') || '').trim().toLowerCase();
       return send(200, { ...v, picks: picksLog({ sport: sport === 'nba' || sport === 'nfl' ? sport : '', excludeSlugs: amosSlugs }) }); }
+    if (u.pathname === '/api/roi-summary') { // read-only: ROI by V1 score bucket and by sport over the full graded log (same rules as the Results tab: provisional grades excluded, n<30 flagged small)
+      const v = PICKS_SWR.v || await buildPicks(false), amosSlugs = ((v && v.account && v.account.positions) || []).filter(p => p.by === 'Amos').map(p => p.slug), picks = picksLog({ sport: '', excludeSlugs: amosSlugs });
+      return send(200, { ...require('./ui-logic').roiBuckets(picks), picks: picks.length, source: 'full log', updated: Date.now() }); }
     if (u.pathname === '/api/picks') {
       const force = u.searchParams.has('refresh'), age = Date.now() - PICKS_SWR.t;
       if (!force && PICKS_SWR.v && age < 5 * 60e3) { if (age > 20e3 && !PICKS_SWR.busy) { PICKS_SWR.busy = true; buildPicks(false).then(v => { PICKS_SWR = { t: Date.now(), v }; }).catch(() => {}).finally(() => { PICKS_SWR.busy = false; }); } return send(200, PICKS_SWR.v); }
