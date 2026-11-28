@@ -256,19 +256,23 @@ function skipped(o, why) { const k = o.label + '|' + why, prev = SKIPS.find(x =>
 const slugBusy = s => Date.now() - (slugHits.get(s) || 0) < 30 * 60e3;
 async function autoTrade(opps, gate, opts) {
   const X = { ...arbCfg(), ...execCfg() };
-  X.mode = FAST.fastMode(X.mode, opts, arbCfg()); // fast-lane locks are paper-only while arb.fastPaperOnly is on (default)
+  const realMode = X.mode; X.mode = FAST.fastMode(X.mode, opts, arbCfg()); // fast-lane locks are paper-only while arb.fastPaperOnly is on (default)
   if (X.mode !== 'paper' && X.mode !== 'live') return;
+  // A fast lock forced to paper does NOTHING but log: no paperTrade, no slugHits, so it can never block a slow live trade on that market.
+  // The live safety gates below still run as in live mode, so 'would fire' means live would have fired it.
+  const forced = realMode === 'live' && X.mode === 'paper', gm = forced ? 'live' : X.mode;
   if (cfg().paused) { for (const o of opps) skipped(o, 'everything is paused (master pause)'); return; }
   for (const o of opps) {
     if (slugBusy(o.pm.slug)) { skipped(o, 'already traded this market in the last 30 min'); continue; }
     if (o.best.profit < X.minLockCents / 100) { skipped(o, `under ${X.minLockCents}¢ per contract after fees`); continue; }
     if (o.note && o.kind !== 'future') { skipped(o, 'rule risk: ' + o.note); continue; }
     if (o.conf === 'check') { skipped(o, 'futures match not confirmed (tap ✓ Same question)'); continue; }
-    if (X.mode === 'live' && o.kind === 'winner' && SOCCER.has(o.league)) { skipped(o, 'soccer games: paper only until the draw-matching fix is verified'); continue; }
+    if (gm === 'live' && o.kind === 'winner' && SOCCER.has(o.league)) { skipped(o, 'soccer games: paper only until the draw-matching fix is verified'); continue; }
     if (gate && !gate(o)) { skipped(o, 'settles too far out for the %/yr bar'); continue; }
     // Futures go LIVE only on pairs Amos confirmed on the board, and only when both exchanges price them within 10¢ (paper still tests 'sure' ones)
-    if (X.mode === 'live' && o.kind === 'future' && (o.conf !== 'confirmed' || o.gap == null || Math.abs(o.gap) > 0.10)) { skipped(o, 'futures: live only for pairs you confirmed'); continue; }
-    if (X.mode === 'live') { const why = o.kind === 'future' ? (o.boundUnknown ? 'futures: edge wording unclear on one side' : breaker()) : liveSafety(o); if (why) { skipped(o, why); continue; } }
+    if (gm === 'live' && o.kind === 'future' && (o.conf !== 'confirmed' || o.gap == null || Math.abs(o.gap) > 0.10)) { skipped(o, 'futures: live only for pairs you confirmed'); continue; }
+    if (gm === 'live') { const why = o.kind === 'future' ? (o.boundUnknown ? 'futures: edge wording unclear on one side' : breaker()) : liveSafety(o); if (why) { skipped(o, why); continue; } }
+    if (forced) { noteWouldFire(o); continue; }
     try {
       if (X.mode === 'live') {
         const r = await LIVE.liveTrade(get, o, X, EXEC, notifyLive);
@@ -279,6 +283,9 @@ async function autoTrade(opps, gate, opts) {
     } catch (e) { console.warn('[arb exec]', e.message); }
   }
 }
+const WOULD_FIRE = []; // fast locks that live mode would have fired but fastPaperOnly held back (shown in the fast status block)
+function noteWouldFire(o) { WOULD_FIRE.unshift({ t: Date.now(), label: o.label, game: o.game, cents: +(o.best.profit * 100).toFixed(1), lockToFireMs: o.lockToFireMs ?? null }); if (WOULD_FIRE.length > 20) WOULD_FIRE.length = 20;
+  console.log(`[arb fast] would fire (paper-only, nothing placed): ${o.label} +${(o.best.profit * 100).toFixed(1)}¢`); }
 let lastFailAlert = 0;
 async function notifyLive({ rec, halt, failed }) {
   if (!rec) return; const S = require('./notify-style'), $ = x => '$' + (+x || 0).toFixed(2);
@@ -377,7 +384,7 @@ function mergeFast(rows, r) { // fresh quotes into the Artie tab lists (opps / n
   const all = [...base, ...rows];
   return { ...S.games, opps: all.filter(x => x.best.profit > 0).sort((a, b) => b.best.profit - a.best.profit).slice(0, 50),
     nearMisses: all.filter(x => x.best.profit <= 0).sort((a, b) => b.best.profit - a.best.profit).slice(0, 10),
-    fast: { t: r.t, ms: r.ms, pairs: r.list, quoted: r.quoted, locks: r.locks, fired: r.fired.slice(0, 10), rejected: r.rejected.slice(0, 10), kReqs: r.stats?.kReqs, pReqs: r.stats?.pReqs, paperOnly: arbCfg().fastPaperOnly !== false } };
+    fast: { t: r.t, ms: r.ms, pairs: r.list, quoted: r.quoted, locks: r.locks, fired: r.fired.slice(0, 10), rejected: r.rejected.slice(0, 10), cooling: r.cooling || 0, wouldFire: WOULD_FIRE.slice(0, 10), kReqs: r.stats?.kReqs, pReqs: r.stats?.pReqs, paperOnly: arbCfg().fastPaperOnly !== false } };
 }
 async function fastCycle() {
   const C = arbCfg();
