@@ -710,6 +710,15 @@ function arbSetup(a){ // Settings → Kalshi & arb bot (Mac only)
       <p id="arbMsg" class="small muted" style="margin:6px 0 0">Live buys Kalshi first (all-or-nothing), then Polymarket (all-or-nothing). If Polymarket misses, the Kalshi leg is sold back. Anything left unhedged stops the bot until you clear it.</p>
     </section>`;
 }
+function arbStripHtml(a){ const z = UI.arbStrip(a), $ = x => '$' + (+x || 0).toFixed(2), col = { live: 'var(--mint)', paper: 'var(--blue,#4a90e2)', halted: 'var(--coral)', off: 'var(--mute)' }[z.state];
+  const when = t => t ? new Date(t).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' }) : 'never';
+  return `<div class="arbstrip" style="display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;padding:10px 14px;margin:8px 0;border-radius:12px;border:1px solid ${col};background:rgba(127,127,127,.08)">
+    <b style="color:${col}">${z.state === 'halted' ? '⏸' : '●'} ${z.stateLabel}</b>
+    <span class="small">Today <b>${$(z.spent)}</b> of ${z.dailyCap != null ? $(z.dailyCap) : 'no cap'}</span>
+    <span class="small">Open <b>${z.openUsd != null ? $(z.openUsd) : '–'}</b> of ${z.openCap != null ? $(z.openCap) : 'no cap'}</span>
+    <span class="small muted">Breaker reset: ${when(z.breakerResetAt)}</span>
+    ${z.capHit ? `<b class="small" style="color:var(--coral)" title="${esc(z.capHitSkip ? z.capHitSkip.label + ': ' + z.capHitSkip.why : '')}">⛔ ${esc(z.capHit)}: new locks are blocked</b>` : ''}
+    ${z.haltReason ? `<span class="small" style="flex-basis:100%;color:var(--coral)">${esc(z.haltReason)}</span>` : ''}</div>`; }
 function arbSection(a){ // Bot #3: Kalshi vs Polymarket, games + everything else. Alerts only: Amos buys both legs himself
   if (!a) return '';
   const F = a.futures || {};
@@ -735,6 +744,7 @@ function arbSection(a){ // Bot #3: Kalshi vs Polymarket, games + everything else
   const allOpps = [...(a.opps || []), ...(F.opps || [])];
   const allGaps = [...(a.gaps || []), ...(F.gaps || [])].sort((x, y) => Math.abs(y.gap) - Math.abs(x.gap));
   return `<section><div class="sh"><h2>⚖️ Artie the Arbiter: Kalshi vs Polymarket</h2><p>Scans every market both exchanges list. A lock = YES on one + NO on the other costs under $1 after fees, so it pays no matter what happens. ${(a.exec?.mode || 'paper') === 'live' ? 'The bot buys both legs itself, within your caps.' : 'Paper mode: it logs what it would buy, no real money.'}</p></div>
+    ${arbStripHtml(a)}
     <div class="small muted" style="margin-bottom:6px">🏟 Games: ${a.updated ? `${a.games} games (${lg || 'none'}), ${a.compared} markets · ${ago(a.updated)}` : `starting${a.scanning ? ': ' + esc(a.scanning) : ''}…`}<br>
     🌐 Everything else: ${F.updated ? `${F.matched} matched of ${F.pmMarkets} Polymarket / ${F.kalshiMarkets} Kalshi markets (${F.high} sure) · ${cats} · ${ago(F.updated)}` : `starting${F.scanning ? ': ' + esc(F.scanning) : ''}…`}${F.error ? ` · <span style="color:var(--red,#e5484d)">${esc(F.error)}</span>` : ''}</div>
     ${arbLiveBox(a)}
