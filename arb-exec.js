@@ -46,9 +46,13 @@ function legsFor(o) {
 
 function readPaper() { try { return JSON.parse(fs.readFileSync(PAPER, 'utf8')); } catch { return []; } }
 const recent = new Map();
-async function paperTrade(get, o, C) {
-  const key = o.key + '|' + o.best.yesOn;
-  if (Date.now() - (recent.get(key) || 0) < 30 * 60e3) return null; // we'd already hold it
+async function paperTrade(get, o, C) { // reserve the key before the first await so two concurrent calls (slow pass + another) cannot both record the same lock
+  const key = o.key + '|' + o.best.yesOn, prev = recent.get(key);
+  if (Date.now() - (prev || 0) < 30 * 60e3) return null; // we'd already hold it
+  recent.set(key, Date.now()); let done = false;
+  try { const r = await paperTrade1(get, o, C, key); done = !!(r && !r.skipped); return r; } finally { if (!done) { if (prev) recent.set(key, prev); else recent.delete(key); } } // a skip or error does not count as held
+}
+async function paperTrade1(get, o, C, key) {
   const L = legsFor(o);
   const [kL, pL] = await Promise.all([kalshiLadder(get, L.kalshi.ticker, L.kalshi.side), pmLadder(get, L.pm.slug, L.pm.side)]);
   const yesL = o.best.yesOn === 'Kalshi' ? kL : pL, noL = o.best.yesOn === 'Kalshi' ? pL : kL;
@@ -58,11 +62,10 @@ async function paperTrade(get, o, C) {
   const today = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Chicago' }), log = readPaper();
   const spentToday = log.filter(x => x.day === today).reduce((t, x) => t + x.yCost + x.nCost, 0);
   if (spentToday + s.yCost + s.nCost > (+C.dailyCapUsd || 500)) return { skipped: 'daily cap' };
-  recent.set(key, Date.now());
   const rec = { t: Date.now(), day: today, mode: 'paper', label: o.label, game: o.game, kind: o.kind, conf: o.conf || null, days: o.days ?? null,
     yesOn: o.best.yesOn, noOn: o.best.noOn, kalshi: L.kalshi, pm: { side: L.pm.side, slug: L.pm.slug }, contracts: s.n,
     avgYes: +(s.yCost / s.n).toFixed(4), avgNo: +(s.nCost / s.n).toFixed(4), yCost: s.yCost, nCost: s.nCost, fees: s.fees, profit: s.profit };
-  log.push(rec); fs.writeFileSync(PAPER, JSON.stringify(log.slice(-5000)));
+  log.push(rec); fs.mkdirSync(path.dirname(PAPER), { recursive: true }); const tmp = PAPER + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(log.slice(-5000))); fs.renameSync(tmp, PAPER); // atomic: a reader never sees a half-written file
   return rec;
 }
 function paperSummary() {

@@ -214,6 +214,15 @@ const baseDeps = over => ({ cfg: { minLockCents: 2, fastMaxQuoteMs: 1500, fastPa
   await T('pro leagues keep the old any-word match (strict=false); only the three college leagues are strict', async () => {
     assert.strictEqual(BOT.teamsMatch('Boston at New York', 'Boston Celtics vs. New York Knicks', false), true);
     for (const s of ['KXNCAAFGAME', 'KXNCAAMBGAME', 'KXNCAAWBGAME']) assert.strictEqual(BOT.LEAGUES[s].college, true); assert.ok(!BOT.LEAGUES.KXNBAGAME.college); });
+  await T('arb-paper.json: two concurrent paper trades on one lock record it once; atomic write leaves no temp file; a skip does not reserve the lock', async () => {
+    resetData(); const lg = async (w, p) => w === 'k' ? { orderbook_fp: { no_dollars: [['0.55', '100']], yes_dollars: [['0.44', '100']] } } : { marketData: { bids: [{ px: { value: '0.53' }, qty: '100' }], offers: [{ px: { value: '0.55' }, qty: '100' }] } };
+    const o = () => { const x = BOT.compare('KXNBAGAME-26NOV29BOSNYK|BOS', 'Boston to win', BOT.kQuote(kMkt(0.45, 0.56)), BOT.pmQuote({ ...pMkt(0.53, 0.55), slug: 'nba-bos-ny-paperrace-2026-11-29' }, false), { game: 'NBA: Boston at New York', league: 'NBA', kind: 'winner', note: '', start: null }); return x; };
+    const C = { maxPerSideUsd: 3, minLockCents: 2, dailyCapUsd: 500 };
+    const [a, b] = await Promise.all([origPaper(lg, o(), C), origPaper(lg, o(), C)]);
+    const log = JSON.parse(fs.readFileSync(path.join(TMP, 'data', 'arb-paper.json'), 'utf8')); assert.strictEqual(log.length, 1); assert.strictEqual([a, b].filter(x => x && !x.skipped).length, 1);
+    assert.ok(!fs.existsSync(path.join(TMP, 'data', 'arb-paper.json.tmp')));
+    const o2 = o(); o2.key += 'z'; const thin = async (w) => w === 'k' ? { orderbook_fp: { no_dollars: [['0.55', '1']], yes_dollars: [] } } : { marketData: { bids: [], offers: [{ px: { value: '0.55' }, qty: '1' }] } };
+    assert.ok((await origPaper(thin, o2, C)).skipped); const again = await origPaper(lg, o2, C); assert.ok(again && !again.skipped, 'a skipped attempt must not block the next one'); });
   await T('college leagues present with verified codes, slug guesses off (strict name search)', async () => {
     for (const [s, lg] of [['KXNCAAFGAME', 'cfb'], ['KXNCAAMBGAME', 'cbb'], ['KXNCAAWBGAME', 'wcbb']]) { assert.strictEqual(BOT.LEAGUES[s].lg, lg); assert.strictEqual(BOT.LEAGUES[s].slugGuess, false); } });
   await T('sacred files: caps, 2x depth check, minimums and breaker text unchanged in arb-live.js / arb-exec.js', async () => {
