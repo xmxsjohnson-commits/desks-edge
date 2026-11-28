@@ -33,5 +33,23 @@
       breakerResetAt: num(a.breaker?.resetAt), capHit, capHitSkip: hit ? { label: hit.label, why: hit.why, t: hit.t } : null };
   };
 
+  // ---- 1) Artie tab: which locks to show, in what order ----
+  const chiDay = t => new Date(t).toLocaleDateString('en-CA', { timeZone: 'America/Chicago' });
+  const MIN_LOCK = 0.02, LONG_DAYS = 7; // under 2 cents per $1 pair, or a future settling in more than 7 days (or no date): hidden by default
+  UI.arbIsLongFuture = o => !!o && o.kind === 'future' && (o.days == null || o.days > LONG_DAYS);
+  UI.arbIsThin = o => !o || !o.best || !(o.best.profit >= MIN_LOCK - 1e-9);
+  UI.arbSameDay = (o, now = Date.now()) => { const t = o && o.start ? Date.parse(o.start) : NaN; return Number.isFinite(t) && chiDay(t) === chiDay(now) && t > now - 4 * 3600e3; };
+  // contracts we could buy within the per-side cap, and the profit that locks (profit per $1 pair x contracts). null when no cap is set.
+  UI.arbProfitAtCap = (o, capPerSide) => { if (!o || !o.best || !(+capPerSide > 0)) return null; const px = Math.max(+o.best.yes || 0, +o.best.no || 0); if (!(px > 0)) return null;
+    const n = Math.floor(+capPerSide / px + 1e-9); return { contracts: n, profit: +(n * o.best.profit).toFixed(2) }; };
+  UI.arbCountdown = (o, now = Date.now()) => { const t = o && o.start ? Date.parse(o.start) : NaN; if (!Number.isFinite(t)) return null; const m = Math.round((t - now) / 60000);
+    if (m <= 0) return m > -240 ? `started ${Math.abs(m) < 60 ? Math.abs(m) + 'm' : Math.floor(Math.abs(m) / 60) + 'h ' + (Math.abs(m) % 60) + 'm'} ago` : 'started'; return m < 60 ? `starts in ${m}m` : m < 1440 ? `starts in ${Math.floor(m / 60)}h ${m % 60}m` : `starts in ${Math.floor(m / 1440)}d ${Math.floor(m % 1440 / 60)}h`; };
+  // Returns { shown, hidden, all } where shown = same-day first (soonest start first), then the rest by $ profit at the cap (or cents) desc.
+  UI.arbView = (opps, o = {}) => { const now = o.now ?? Date.now(), cap = o.capPerSide, showAll = !!o.showAll;
+    const decorated = (opps || []).filter(x => x && x.best).map(x => ({ ...x, _m: { sameDay: UI.arbSameDay(x, now), countdown: UI.arbCountdown(x, now), atCap: UI.arbProfitAtCap(x, cap), thin: UI.arbIsThin(x), longFuture: UI.arbIsLongFuture(x) } }));
+    const rank = (a, b) => (b._m.sameDay - a._m.sameDay) || (a._m.sameDay && b._m.sameDay ? Date.parse(a.start) - Date.parse(b.start) : 0) || ((b._m.atCap ? b._m.atCap.profit : 0) - (a._m.atCap ? a._m.atCap.profit : 0)) || (b.best.profit - a.best.profit);
+    const sorted = decorated.slice().sort(rank), hiddenSet = x => x._m.thin || x._m.longFuture;
+    return { shown: showAll ? sorted : sorted.filter(x => !hiddenSet(x)), hidden: sorted.filter(hiddenSet), all: sorted }; };
+
   if (typeof module !== 'undefined' && module.exports) module.exports = UI; else root.UI = UI;
 })(typeof window !== 'undefined' ? window : globalThis);

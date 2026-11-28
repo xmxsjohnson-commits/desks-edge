@@ -31,5 +31,22 @@ T('arbStrip: cap hit when spend/open reach the cap; empty input is safe', () => 
   assert.strictEqual(UI.arbStrip({ exec: { mode: 'live', dailyCapUsd: 50 }, live: { today: { deployed: 50 } } }, NOW).capHit, 'Daily cap hit');
   assert.strictEqual(UI.arbStrip({ exec: { mode: 'live', dailyCapUsd: 50, maxOpenUsd: 20 }, live: { today: { deployed: 1 }, openUsd: 20 } }, NOW).capHit, 'Open cap hit');
   assert.strictEqual(UI.arbStrip(null).state, 'paper'); });
+const op = (label, o) => ({ label, kind: 'game', best: { profit: 0.05, yes: 0.4, no: 0.5 }, ...o });
+const N1 = Date.parse('2026-11-28T12:00:00-06:00'), at = h => new Date(N1 + h * 3600e3).toISOString();
+T('arb filters: long-dated futures and sub-2c locks are hidden unless showAll', () => {
+  const L = [op('today', { start: at(2) }), op('fut', { kind: 'future', days: 40 }), op('fut-near', { kind: 'future', days: 3 }), op('thin', { start: at(1), best: { profit: 0.015, yes: 0.4, no: 0.5 } }), op('exact2', { start: at(3), best: { profit: 0.02, yes: 0.4, no: 0.5 } }), op('future-nodays', { kind: 'future' })];
+  const v = UI.arbView(L, { now: N1, capPerSide: 50 }); assert.deepStrictEqual(v.shown.map(x => x.label).sort(), ['exact2', 'fut-near', 'today']); assert.deepStrictEqual(v.hidden.map(x => x.label).sort(), ['fut', 'future-nodays', 'thin']);
+  assert.strictEqual(UI.arbView(L, { now: N1, showAll: true }).shown.length, 6); });
+T('arb order: same-day first (soonest start), then by $ profit at the cap', () => {
+  const L = [op('tomorrow-big', { start: at(30), best: { profit: 0.09, yes: 0.4, no: 0.5 } }), op('today-late', { start: at(5) }), op('today-soon', { start: at(1) }), op('later-small', { start: at(48), best: { profit: 0.03, yes: 0.4, no: 0.5 } })];
+  assert.deepStrictEqual(UI.arbView(L, { now: N1, capPerSide: 50 }).shown.map(x => x.label), ['today-soon', 'today-late', 'tomorrow-big', 'later-small']); });
+T('arb $ profit at the cap: contracts = floor(cap / dearer leg) x profit per pair', () => {
+  assert.deepStrictEqual(UI.arbProfitAtCap({ best: { profit: 0.05, yes: 0.4, no: 0.5 } }, 50), { contracts: 100, profit: 5 }); assert.deepStrictEqual(UI.arbProfitAtCap({ best: { profit: 0.034, yes: 0.3, no: 0.6 } }, 50), { contracts: 83, profit: 2.82 });
+  assert.strictEqual(UI.arbProfitAtCap({ best: { profit: 0.05, yes: 0.4, no: 0.5 } }, 0), null); assert.strictEqual(UI.arbProfitAtCap({ best: { profit: 0.05 } }, 50), null); });
+T('arb countdown: minutes, hours, days, started, no start', () => {
+  const c = m => UI.arbCountdown({ start: new Date(N1 + m * 60000).toISOString() }, N1);
+  assert.strictEqual(c(45), 'starts in 45m'); assert.strictEqual(c(135), 'starts in 2h 15m'); assert.strictEqual(c(1500), 'starts in 1d 1h'); assert.strictEqual(c(-20), 'started 20m ago'); assert.strictEqual(c(-90), 'started 1h 30m ago'); assert.strictEqual(c(-600), 'started');
+  assert.strictEqual(UI.arbCountdown({}, N1), null); });
+T('arb same-day uses Chicago date; a game that ended >4h ago is not "today"', () => { assert.strictEqual(UI.arbSameDay({ start: at(2) }, N1), true); assert.strictEqual(UI.arbSameDay({ start: at(20) }, N1), false); assert.strictEqual(UI.arbSameDay({ start: at(-6) }, N1), false); assert.strictEqual(UI.arbSameDay({}, N1), false); });
 //__MORE__
 console.log(`\n${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);
