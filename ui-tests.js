@@ -48,5 +48,14 @@ T('arb countdown: minutes, hours, days, started, no start', () => {
   assert.strictEqual(c(45), 'starts in 45m'); assert.strictEqual(c(135), 'starts in 2h 15m'); assert.strictEqual(c(1500), 'starts in 1d 1h'); assert.strictEqual(c(-20), 'started 20m ago'); assert.strictEqual(c(-90), 'started 1h 30m ago'); assert.strictEqual(c(-600), 'started');
   assert.strictEqual(UI.arbCountdown({}, N1), null); });
 T('arb same-day uses Chicago date; a game that ended >4h ago is not "today"', () => { assert.strictEqual(UI.arbSameDay({ start: at(2) }, N1), true); assert.strictEqual(UI.arbSameDay({ start: at(20) }, N1), false); assert.strictEqual(UI.arbSameDay({ start: at(-6) }, N1), false); assert.strictEqual(UI.arbSameDay({}, N1), false); });
+const P = (line, o) => ({ market: 'polymarket', gid: 'g1', pid: 'p1', stat: 'pts', line, side: 'yes', score: 70, slug: 's' + line, ...o });
+T('ladders: rungs of one player+stat+game collapse into one card, sorted by line, lead = best edge', () => {
+  const g = UI.groupLadders([P(20, { edge2: 0.05 }), P(25, { edge2: 0.17 }), P(30, { edge2: 0.02 }), P(20, { pid: 'p2', edge2: 0.9 })]);
+  assert.strictEqual(g.length, 2); assert.strictEqual(g[0].line, 25); assert.deepStrictEqual(g[0]._rungs.map(r => r.line), [20, 25, 30]); assert.strictEqual(g[1]._rungs.length, 1); });
+T('ladders: different stat, game or market never merge; no pid/stat/gid stays single; order of first appearance kept', () => {
+  const g = UI.groupLadders([P(20), P(20, { stat: 'reb' }), P(20, { gid: 'g2' }), P(20, { market: 'kalshi' }), P(20, { pid: null }), P(25, { pid: null })]); assert.strictEqual(g.length, 6); assert.ok(g.every(x => x._rungs.length === 1));
+  assert.strictEqual(UI.ladderKey({ pid: 'p1', stat: 'pts', gid: 'g1' }), 'polymarket|g1|p1|pts'); assert.strictEqual(UI.ladderKey({ pid: 'p1' }), null); });
+T('ladders: lead falls back to V1 score without edge2; empty input is safe; input not mutated', () => {
+  const inp = [P(20, { score: 70 }), P(25, { score: 88 })], copy = JSON.stringify(inp); const g = UI.groupLadders(inp); assert.strictEqual(g[0].line, 25); assert.strictEqual(JSON.stringify(inp), copy); assert.deepStrictEqual(UI.groupLadders(null), []); });
 //__MORE__
 console.log(`\n${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);

@@ -51,5 +51,18 @@
     const sorted = decorated.slice().sort(rank), hiddenSet = x => x._m.thin || x._m.longFuture;
     return { shown: showAll ? sorted : sorted.filter(x => !hiddenSet(x)), hidden: sorted.filter(hiddenSet), all: sorted }; };
 
+  // ---- 5) ladder picks: one card per market + game + player + stat, rungs (lines) inside ----
+  // Lead rung = biggest calibrated edge (edge2), else highest V1 score. Plays without a player id or stat are never merged.
+  const better = (a, b) => { const ea = typeof a.edge2 === 'number' ? a.edge2 : -Infinity, eb = typeof b.edge2 === 'number' ? b.edge2 : -Infinity; return ea !== eb ? ea > eb : (a.score || 0) > (b.score || 0); };
+  UI.ladderKey = t => (t && t.pid != null && t.stat && t.gid != null) ? [t.market || 'polymarket', t.gid, t.pid, t.stat].join('|') : null;
+  UI.groupLadders = plays => {
+    const out = [], idx = new Map();
+    for (const t of plays || []) { const k = UI.ladderKey(t);
+      if (k == null) { out.push({ ...t, _rungs: [t] }); continue; }
+      let g = idx.get(k); if (!g) { g = { lead: t, rungs: [] }; idx.set(k, g); out.push(g); }
+      g.rungs.push(t); if (better(t, g.lead)) g.lead = t; }
+    return out.map(g => g.rungs ? { ...g.lead, _rungs: g.rungs.slice().sort((a, b) => (a.line - b.line) || String(a.side).localeCompare(String(b.side))) } : g);
+  };
+
   if (typeof module !== 'undefined' && module.exports) module.exports = UI; else root.UI = UI;
 })(typeof window !== 'undefined' ? window : globalThis);
