@@ -192,37 +192,21 @@ function readAutobetMinScore() {
     return { ok: false, min: null, reason: 'autobet.minScore missing or not a number' };
   }
 }
-// Autobet-only live-buy switch (config.autobet.liveEnabled). Independent of
-// top-level liveEnabled, which still controls Amos's manual live bets.
-// Default true if the key is undefined so a missing key does not change
-// behavior; explicit false turns off live NFL buys until the Nov 29 review.
-// Live exits (free-roll / trail / cuts) and NBA are not gated here.
-function readAutobetLiveEnabled() {
+// [auditfix2 B6] Autobet-only switches (config.autobet.liveEnabled / config.autobet.buysEnabled), independent of
+// top-level liveEnabled (Amos's manual live bets). FAIL CLOSED: only an explicit true allows buys. An unreadable or
+// unparseable config.json, a missing autobet block, or a missing/non-boolean key all mean "no buys" (the server's
+// orderGate enforces the same rule for X-Edge-Bot: gary, so a stale build here still cannot buy).
+// Live exits (free-roll / trail / cuts), cancels and NBA exit management are not gated here.
+function readAutobetSwitch(key) {
   try {
     const c = JSON.parse(fs.readFileSync(path.join(CODE, 'config.json'), 'utf8'));
-    const v = c && c.autobet ? c.autobet.liveEnabled : undefined;
-    if (v === undefined) return true;
-    return v !== false;
+    return !!(c && c.autobet && c.autobet[key] === true);
   } catch {
-    return true;
+    return false;
   }
 }
-// Autobet-only buy switch (config.autobet.buysEnabled). Independent of
-// top-level liveEnabled, which still controls Amos's manual live bets.
-// Default true if the key is undefined so a missing key does not change
-// behavior; explicit false turns off all NFL autobet buys (pre-game and live)
-// until the Nov 29 recalibration. Live exits (free-roll / trail / cuts),
-// cancels, and board pick logging are not gated here.
-function readAutobetBuysEnabled() {
-  try {
-    const c = JSON.parse(fs.readFileSync(path.join(CODE, 'config.json'), 'utf8'));
-    const v = c && c.autobet ? c.autobet.buysEnabled : undefined;
-    if (v === false) return false;
-    return true;
-  } catch {
-    return true;
-  }
-}
+function readAutobetLiveEnabled() { return readAutobetSwitch('liveEnabled'); }
+function readAutobetBuysEnabled() { return readAutobetSwitch('buysEnabled'); }
 
 // Buy score gate (pre-game and live, NFL and NBA). Exported for tests.
 function scoreGate(score, minScore) {
@@ -1065,6 +1049,90 @@ async function cancelDue(L, gamesById) {
   saveLedger(L);
 }
 
+// ---- [auditfix2 B7] lost place responses ----
+let RECOVER_WAIT_MS = 2000; // exchange indexing delay (NOTES.md: GET order 404s ~1s after place); tests set 0
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+function placeErrorAmbiguous(e) {
+  if (!e) return true;
+  if (!e.status) return true; // no HTTP answer at all (connection reset, timeout, server restarting)
+  if (e.status >= 500) return true;
+  return /Polymarket 5\d\d|fetch failed|time(d)? ?out|ETIMEDOUT|ECONN|EPIPE|socket|network|aborted|terminated|UND_ERR/i.test(String(e.message || ''));
+}
+function wirePriceOf(side, price) { const p = Math.round(+price * 100) / 100; return side === 'no' ? 1 - p : p; }
+function knownOrderIds(L) {
+  const ids = new Set();
+  for (const o of (L && L.orders) || []) if (o && o.orderId) ids.add(String(o.orderId));
+  try { for (const id of OWNER.garyIndex().ids) ids.add(id); } catch {}
+  try { for (const id of OWNER.arbIndex().ids) ids.add(id); } catch {}
+  return ids;
+}
+// Match one open order to a pending/unconfirmed record: slug, side/intent, price, qty, created at/after the record (+/-5 s) and within 60 s
+// (or, for a later re-check, within the record's own age + 60 s). Orders already tracked by anyone are never matched.
+function matchOpenOrder(open, rec, L, maxAgeMs) {
+  const known = knownOrderIds(L);
+  const wire = wirePriceOf(rec.side, rec.price);
+  const wantIntent = rec.side === 'no' ? 'ORDER_INTENT_BUY_SHORT' : 'ORDER_INTENT_BUY_LONG';
+  const hits = (open || []).filter((o) => {
+    if (!o || !o.id || known.has(String(o.id))) return false;
+    if ((o.marketSlug || o.slug) !== rec.slug) return false;
+    if (o.intent && o.intent !== wantIntent) return false;
+    const px = o.price != null ? +(o.price.value != null ? o.price.value : o.price) : NaN;
+    if (!(Math.abs(px - wire) < 1e-6)) return false;
+    if (!(Math.abs(+o.quantity - +rec.qty) < 1e-6)) return false;
+    const ct = Date.parse(o.createTime || o.insertTime || '');
+    if (!Number.isFinite(ct)) return false; // cannot prove it is ours without a creation time
+    return ct >= rec.t - 5000 && ct <= rec.t + maxAgeMs;
+  });
+  return hits;
+}
+// One or two lookups of the exchange's open orders. Returns { order } | { multiple:true } | { error } | {} (read fine, no match).
+async function findPlacedOrder(rec) {
+  let last = {};
+  for (let i = 0; i < 2; i++) {
+    if (i > 0 && RECOVER_WAIT_MS > 0) await sleepMs(RECOVER_WAIT_MS);
+    let data;
+    try { data = await api('/api/orders'); } catch (e) { last = { error: e.message }; continue; }
+    if (!data || data.error || !Array.isArray(data.orders)) { last = { error: (data && data.error) || 'open orders unavailable' }; continue; }
+    const hits = matchOpenOrder(data.orders, rec, loadLedgerSafe(), 60000 + (Date.now() - rec.t));
+    if (hits.length === 1) return { order: hits[0] };
+    if (hits.length > 1) return { multiple: true };
+    last = {};
+  }
+  return last;
+}
+function loadLedgerSafe() { try { return loadLedger(); } catch { return { orders: [] }; } }
+function adoptGaryOrderId(rec) {
+  if (!rec.orderId) return;
+  try { if (!OWNER.tagGaryOrder(rec.slug, rec.t, rec.orderId)) OWNER.appendGaryOrder(rec); } catch (e) { log(`gary-orders tag failed: ${e.message}`); }
+}
+// Each pass (before cancelDue): re-check records whose place response was lost (status pending/unconfirmed, no order id).
+// A match is adopted (tracked, tagged Gary, managed by cancelDue like any order). Never places or cancels anything itself.
+async function resolvePendingPlaces(L) {
+  const now = Date.now();
+  const rows = (L.orders || []).filter((o) => o && !o.orderId && (o.status === 'pending' || o.status === 'unconfirmed') && o.kind !== 'exit' && now - (+o.t || 0) >= 3000);
+  if (!rows.length) return;
+  let data;
+  try { data = await api('/api/orders'); } catch (e) { log(`PENDING-CHECK order lookup failed (${e.message}); ${rows.length} unconfirmed order record(s) kept, will retry.`); return; }
+  if (!data || data.error || !Array.isArray(data.orders)) { log(`PENDING-CHECK open orders unavailable (${data && data.error}); ${rows.length} record(s) kept, will retry.`); return; }
+  for (const rec of rows) {
+    const hits = matchOpenOrder(data.orders, rec, L, 60000 + (now - rec.t));
+    if (hits.length === 1) {
+      const o = hits[0];
+      rec.orderId = o.id; rec.status = 'placed'; rec.recovered = true; rec.placeState = o.state || null; rec.intent = o.intent || rec.intent;
+      saveLedger(L); adoptGaryOrderId(rec);
+      log(`PLACE-RECOVERED ${String(rec.side).toUpperCase()} ${rec.player} ${rec.stat} ${rec.line}+ id=${o.id}: found on the exchange on a later check; tracking it.`);
+    } else if (hits.length > 1) {
+      log(`PENDING-CHECK ${rec.slug}: ${hits.length} matching open orders; not guessing. Record kept as ${rec.status}.`);
+    } else if (rec.status === 'pending' && now - rec.t > 20000) {
+      rec.status = 'unconfirmed'; rec.unconfirmedAt = now; rec.unconfirmedReason = 'process stopped before the place call returned'; saveLedger(L);
+      log(`PLACE-UNCONFIRMED ${String(rec.side).toUpperCase()} ${rec.player} ${rec.stat} ${rec.line}+: left pending from an earlier run and not found as open; holding re-buy, spend stays reserved.`);
+    } else if (rec.status === 'unconfirmed' && now - rec.t > 10 * 60 * 1000 && !rec.staleLogged) {
+      rec.staleLogged = true; saveLedger(L);
+      log(`PLACE-UNCONFIRMED-STALE ${String(rec.side).toUpperCase()} ${rec.player} ${rec.stat} ${rec.line}+ price=${rec.price} qty=${rec.qty}: still not open after 10 min (it may have filled instantly or never placed). Check the account; re-buy stays blocked for the day.`);
+    }
+  }
+}
+
 async function placePlay(L, play, game) {
   if (play.side === 'no' && !NO_BUYS_ON) {
     log('SKIP NO play: noBuysEnabled is off');
@@ -1126,19 +1194,10 @@ async function placePlay(L, play, game) {
     return { skipped: true };
   }
 
-  let placed;
-  try {
-    placed = await api('/api/order/place', { method: 'POST', body: { token } });
-  } catch (e) {
-    recordRefusal(L, { kind: playIsLive(play, game) ? 'live' : 'pre', slug: play.slug, side: play.side, player: play.player, stat: play.stat, line: play.line, game: play.game, price, qty, cost, score: play.score, reason: e.message, stage: 'place' });
-    if (capHitMessage(e.message)) return { capHit: true, error: e.message };
-    log(`PLACE refused ${play.side.toUpperCase()} ${play.player} ${play.stat} ${play.line}+: ${e.message}`);
-    return { skipped: true, error: e.message };
-  }
-
-  const params = placed.params || {};
-  const orderId = placed.id || placed.orderId || (placed.order && placed.order.id) || null;
-  const rec = {
+  // [auditfix2 B7] Write the order to the ledger BEFORE the POST ("pending", no order id yet) and tag it as Gary's in
+  // gary-orders.json, so a lost place response can never leave a live order untracked, unlabeled and re-buyable.
+  // Fail closed: if either record cannot be written, nothing is sent.
+  const pendingRec = {
     t: Date.now(),
     day: dayKey(),
     slug: play.slug,
@@ -1154,9 +1213,9 @@ async function placePlay(L, play, game) {
     cost,
     kind,
     gameStateAtPlace: game ? game.state : play.state,
-    orderId,
-    intent: params.intent || null,
-    status: 'placed',
+    orderId: null,
+    intent: play.side === 'no' ? 'ORDER_INTENT_BUY_SHORT' : 'ORDER_INTENT_BUY_LONG',
+    status: 'pending',
     entryMode: entry.mode, // 'ask+2' | 'ask+1' | 'ask' (strong, ask ladder) or 'bid+1'
     ladderStep: entry.step, // cents over the ask (2/1/0), null for bid+1
     askAtPlace: sideAsk(play),
@@ -1168,11 +1227,62 @@ async function placePlay(L, play, game) {
     bookAgree: play.bookAgree === true ? true : play.bookAgree === false ? false : null,
     fillStatus: 'open', // open | partial | filled | partial-cancelled | unfilled-cancelled (from the open-orders list)
     filledQty: 0,
-    placeState: placed.state || (placed.order && placed.order.state) || null,
+    placeState: null,
   };
-  L.orders.push(rec);
+  const rec = pendingRec;
+  try {
+    if (L.corrupt) throw new Error('autobet ledger is corrupt');
+    L.orders.push(rec);
+    atomicWriteJSON(LEDGER_PATH, L, 2);
+    OWNER.appendGaryOrder(rec);
+  } catch (e) {
+    L.orders = L.orders.filter((o) => o !== rec);
+    try { OWNER.dropPendingGaryOrder(rec.slug, rec.t); } catch {}
+    try { if (!L.corrupt) atomicWriteJSON(LEDGER_PATH, L, 2); } catch {}
+    log(`SKIP ${play.side.toUpperCase()} ${play.player} ${play.stat} ${play.line}+: could not write the pending order record (${e.message}); nothing was sent.`);
+    return { skipped: true, error: `pending record failed: ${e.message}` };
+  }
+
+  let placed;
+  try {
+    placed = await api('/api/order/place', { method: 'POST', body: { token } });
+  } catch (e) {
+    // [auditfix2 B7] The response may have been lost AFTER the exchange accepted the order. Look for it before giving up.
+    const found = await findPlacedOrder(rec);
+    if (found && found.order) {
+      log(`PLACE-RECOVERED ${rec.side.toUpperCase()} ${rec.player} ${rec.stat} ${rec.line}+ id=${found.order.id}: place call errored (${e.message}) but the exchange has the order; tracking it.`);
+      placed = { id: found.order.id, state: found.order.state, params: { intent: found.order.intent || rec.intent }, recovered: true };
+    } else {
+      const ambiguous = placeErrorAmbiguous(e) || !!(found && found.multiple); // a definite refusal stays a refusal even if the lookup also failed
+      if (ambiguous) {
+        // Cannot prove it was NOT placed: keep the pending record (blocks a re-buy, spend stays reserved) and re-check on later passes.
+        rec.status = 'unconfirmed';
+        rec.unconfirmedAt = Date.now();
+        rec.unconfirmedReason = String(e.message).slice(0, 200);
+        saveLedger(L);
+        log(`PLACE-UNCONFIRMED ${rec.side.toUpperCase()} ${rec.player} ${rec.stat} ${rec.line}+ price=${price} qty=${qty}: ${e.message}; ${found && found.error ? 'order lookup failed (' + found.error + ')' : found && found.multiple ? 'several matching orders' : 'no matching open order yet'}. Holding re-buy, spend stays reserved, re-checking each pass.`);
+        return { skipped: true, unconfirmed: true, error: e.message };
+      }
+      // Definite refusal (a gate/limit/exchange-4xx answer, and nothing on the exchange): drop the pending record.
+      L.orders = L.orders.filter((o) => o !== rec);
+      saveLedger(L);
+      try { OWNER.dropPendingGaryOrder(rec.slug, rec.t); } catch (e2) { log(`gary-orders pending drop failed: ${e2.message}`); }
+      recordRefusal(L, { kind: playIsLive(play, game) ? 'live' : 'pre', slug: play.slug, side: play.side, player: play.player, stat: play.stat, line: play.line, game: play.game, price, qty, cost, score: play.score, reason: e.message, stage: 'place' });
+      if (capHitMessage(e.message)) return { capHit: true, error: e.message };
+      log(`PLACE refused ${play.side.toUpperCase()} ${play.player} ${play.stat} ${play.line}+: ${e.message}`);
+      return { skipped: true, error: e.message };
+    }
+  }
+
+  const params = placed.params || {};
+  const orderId = placed.id || placed.orderId || (placed.order && placed.order.id) || null;
+  rec.orderId = orderId;
+  rec.intent = params.intent || rec.intent;
+  rec.status = orderId ? 'placed' : 'unconfirmed'; // no order id in the answer: let resolvePendingPlaces find it on the exchange
+  rec.placeState = placed.state || (placed.order && placed.order.state) || null;
+  if (placed.recovered) rec.recovered = true;
   saveLedger(L);
-  try { OWNER.appendGaryOrder(rec); } catch (e) { log(`gary-orders append failed: ${e.message}`); }
+  adoptGaryOrderId(rec);
   log(`PLACE ${rec.side.toUpperCase()} ${rec.player} ${rec.stat} ${rec.line}+ ${rec.game} score=${rec.score} price=${price} qty=${qty} cost=${cost.toFixed(2)} kind=${kind} id=${orderId || 'n/a'} intent=${params.intent || 'n/a'} entry=${entry.mode} ask=${rec.askAtPlace} ev=${rec.evAtLimit} books=${rec.bookAgree} flag->place=${secs(rec.firstFlagAt, rec.t)}s`);
 
   await notifyPlaced(rec);
@@ -2108,7 +2218,7 @@ async function pass() {
   ensureNoBuysOff(L);
 
   if (DRY_ONCE) log('DRY-ONCE: no cancels, no exits placed, no buys placed');
-  else await cancelDue(L, gamesById);
+  else { try { await resolvePendingPlaces(L); } catch (e) { log(`PENDING-CHECK error: ${e.message}`); } await cancelDue(L, gamesById); }
 
   if (!DRY_ONCE) {
     try { await notifyFilledExits(L); }
@@ -2256,6 +2366,7 @@ async function pass() {
       log(`CAP hit during place: ${result.error}. Stopping new orders for this pass.`);
       break;
     }
+    if (result && result.unconfirmed) { log('PLACE unconfirmed: stopping new orders for this pass until it is resolved.'); break; }
     // Refresh limits after a successful place so we don't overshoot.
     if (result && result.placed) {
       try {
@@ -2482,8 +2593,8 @@ async function main() {
 let lastActiveAt = 0;
 // Gary orders that autobet may still have to cancel (10-min live/exit rule) or alert on: keep the loop active for them.
 function pendingGaryOrders(L, now = Date.now()) {
-  return (L.orders || []).filter((o) => o && o.orderId && ['placed', 'partial', 'open'].includes(o.status)
-    && (o.kind === 'live' || o.kind === 'exit') && now - (+o.t || 0) < 6 * 60 * 60 * 1000).length;
+  return (L.orders || []).filter((o) => o && ((o.orderId && ['placed', 'partial', 'open'].includes(o.status)
+    && (o.kind === 'live' || o.kind === 'exit')) || (!o.orderId && (o.status === 'pending' || o.status === 'unconfirmed'))) && now - (+o.t || 0) < 6 * 60 * 60 * 1000).length;
 }
 function msUntilRecapCheck(now = Date.now()) {
   if (readLastRecapDay() === chicagoParts(now).day) return null;
@@ -2528,8 +2639,8 @@ async function recapCli() {
 
 if (require.main !== module) {
   // Test hook only (offline unit tests require a sandboxed copy); prod never takes this branch.
-  module.exports = { scoreGate, readAutobetMinScore, readAutobetLiveEnabled, readAutobetBuysEnabled, allowAutobetMarket, decideEntry, sideAsk, isStrong, buyQueue, placePlay, cancelDue, lightLoopActive, lightCheck, waitForNextPass, markFlag, playKey, loadFlags, decideExit, feePerContract, freeRollQty, isArbPosition, isPolymarketPosition, applyExitState, persistDecisionState, exitSendQty, exitChunk, reconcileFreeRoll, getExitState, setExitState, checkMasterPause, shouldSkipBuysForMasterPause, pauseProxyUrl, tsHttpGet, rulesCheck, outsidePriceBand, loadLedger, saveLedger, atomicWriteJSON, corruptStateReason, fetchOrderById, pass,
-    _set(o) { if ('limits' in o) LAST_LIMITS = o.limits; if ('games' in o) LAST_GAMES = o.games; if ('noBuys' in o) NO_BUYS_ON = o.noBuys; if ('requireBooks' in o) REQUIRE_BOOK_AGREE = o.requireBooks; if (o.band) BAND = o.band; if ('exitStatePath' in o) { EXIT_STATE_PATH = o.exitStatePath; EXIT_STATE = null; } if ('exitState' in o) EXIT_STATE = o.exitState; } };
+  module.exports = { resolvePendingPlaces, findPlacedOrder, matchOpenOrder, placeErrorAmbiguous, scoreGate, readAutobetMinScore, readAutobetLiveEnabled, readAutobetBuysEnabled, allowAutobetMarket, decideEntry, sideAsk, isStrong, buyQueue, placePlay, cancelDue, lightLoopActive, lightCheck, waitForNextPass, markFlag, playKey, loadFlags, decideExit, feePerContract, freeRollQty, isArbPosition, isPolymarketPosition, applyExitState, persistDecisionState, exitSendQty, exitChunk, reconcileFreeRoll, getExitState, setExitState, checkMasterPause, shouldSkipBuysForMasterPause, pauseProxyUrl, tsHttpGet, rulesCheck, outsidePriceBand, loadLedger, saveLedger, atomicWriteJSON, corruptStateReason, fetchOrderById, pass,
+    _set(o) { if ('recoverWaitMs' in o) RECOVER_WAIT_MS = o.recoverWaitMs; if ('limits' in o) LAST_LIMITS = o.limits; if ('games' in o) LAST_GAMES = o.games; if ('noBuys' in o) NO_BUYS_ON = o.noBuys; if ('requireBooks' in o) REQUIRE_BOOK_AGREE = o.requireBooks; if (o.band) BAND = o.band; if ('exitStatePath' in o) { EXIT_STATE_PATH = o.exitStatePath; EXIT_STATE = null; } if ('exitState' in o) EXIT_STATE = o.exitState; } };
 } else if (process.argv.includes('--recap-print') || process.argv.includes('--recap-send')) {
   recapCli().catch((e) => { console.error(e.message); process.exit(1); });
 } else {

@@ -318,8 +318,21 @@ async function creditByOrderId(id, reason) {
 let loggedSettledSkip = false;
 async function reconcileSpend() {
   const L = ledger();
-  let open = [];
-  try { open = await openOrders(); } catch (e) { console.warn('[spend] open orders', e.message); }
+  let open = [], openOk = false;
+  try { open = await openOrders(); openOk = true; } catch (e) { console.warn('[spend] open orders', e.message); }
+  // [auditfix2 B7] A reserve row with no orderId means the place response was lost. If the order is working on the exchange,
+  // tag the row with its id (match: slug, intent, wire price, qty, created right after the reserve) so it is reconciled and
+  // released like any other. Never guesses: an order id already on a row, or any mismatch, is left alone; unmatched rows stay reserved.
+  if (openOk) {
+    let tagged = 0;
+    for (const e of L) {
+      if (e.settled || e.orderId || !e.t || Date.now() - e.t < 3000) continue;
+      const cand = open.filter(o => o && o.id && (o.marketSlug || o.slug) === e.slug && String(o.intent || '') === String(e.intent || '') && Math.abs((amt(o.price) ?? NaN) - (+e.wirePrice)) < 1e-6 && Math.abs((+o.quantity) - (+e.qty)) < 1e-6
+        && !L.some(x => x.orderId === o.id) && (() => { const ct = Date.parse(o.createTime || o.insertTime || ''); return Number.isFinite(ct) && ct >= e.t - 5000 && ct <= e.t + 120000; })());
+      if (cand.length === 1) { e.orderId = cand[0].id; tagged++; console.log('[spend] tagged orphan reserve row with order', cand[0].id, e.slug); }
+    }
+    if (tagged) { try { saveLedger(L); } catch (err) { console.warn('[spend] could not save tagged rows', err.message); } }
+  }
   const openIds = new Set(open.map(o => o.id));
   const results = [];
   let skippedSettled = 0;

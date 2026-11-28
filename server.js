@@ -606,6 +606,14 @@ async function accountView(force) {
   return { ...a, positions, summary: { openCount: open.length, openCost: open.reduce((s, p) => s + (p.cost || 0), 0), openValue: open.reduce((s, p) => s + (p.value || 0), 0),
     realized: positions.reduce((s, p) => s + (p.realized || 0), 0) }, trades: a.trades.slice(0, 150).map(tq => ({ ...tq, label: idx[tq.slug]?.title || tq.slug, game: idx[tq.slug]?.game || '', by: OWNER.ownerOfPosition({ slug: tq.slug }) })) };
 }
+// [auditfix2 B9] Full activity list (up to 500: snapshot pages 5 x 100) for the watchdog's daily loss stop, tagged by owner.
+// ok:false when the account can't be read (never an empty list that reads as "$0 lost").
+async function pnlTradesForWatchdog() {
+  const a = await ACC.snapshot();
+  if (!a || !a.connected) return { ok: false, error: 'account not connected' };
+  if (a.error) return { ok: false, error: a.error };
+  return { ok: true, trades: (a.trades || []).map(tq => ({ slug: tq.slug, time: tq.time, pnl: tq.pnl, by: OWNER.ownerOfPosition({ slug: tq.slug }) })) };
+}
 function heldBidsFromIndex(positions, idx) {
   const bids = {};
   for (const p of positions || []) {
@@ -657,9 +665,47 @@ async function exitGate(o) {
   if (avail.side !== o.side) throw new Error(`Exit side ${o.side} does not match the held side ${avail.side || 'none'}.`);
   if (!(+o.qty >= 0.01) || +o.qty > (avail.available + 1e-9)) throw new Error(`Exit qty ${o.qty} exceeds qtyAvailable ${avail.available}.`);
 }
+// [auditfix2 B6] Master pause for Gary's buys (Mac /api/pause over the Tailscale userspace HTTP proxy, same rule as
+// autobet: paused=true blocks the buy; unreachable / bad answer is logged and the buy continues).
+const MASTER_PAUSE_URL = 'http://fears-mac-mini.tail365470.ts.net./api/pause';
+function masterPauseGet(timeoutMs = 3000) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: 1056, method: 'GET', path: MASTER_PAUSE_URL, timeout: timeoutMs,
+      headers: { Host: 'fears-mac-mini.tail365470.ts.net', Accept: 'application/json', Connection: 'close' } }, (res) => {
+      const chunks = []; res.on('data', (c) => chunks.push(c)); res.on('end', () => resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('timeout', () => req.destroy(new Error('timeout after ' + timeoutMs + 'ms')));
+    req.on('error', reject); req.end();
+  });
+}
+let masterPauseGetFn = masterPauseGet; // test hook
+async function masterPaused() {
+  try {
+    const r = await masterPauseGetFn(3000);
+    if (!r || r.status !== 200) { console.log('[pause] Mac /api/pause unreachable (HTTP ' + (r && r.status) + '); continuing normally'); return false; }
+    let j; try { j = JSON.parse(String(r.text || '')); } catch { console.log('[pause] Mac /api/pause unreachable (invalid JSON); continuing normally'); return false; }
+    return !!(j && j.paused === true);
+  } catch (e) { console.log('[pause] Mac /api/pause unreachable (' + ((e && e.message) || e) + '); continuing normally'); return false; }
+}
+// [auditfix2 B7] Count of /api/order/place requests in flight. A code-update restart (fs.watch -> exit 75) waits for them
+// so a lost place response is not caused by our own restart.
+let orderInFlight = 0, restartDeferred = false, restartDeferredAt = 0;
+function exitForCodeUpdate() { console.log('\n  Code updated, restarting…'); process.exit(75); }
+function onCodeUpdated() {
+  if (orderInFlight > 0) { if (!restartDeferred) { restartDeferred = true; restartDeferredAt = Date.now(); console.log(`\n  Code updated; restart deferred until ${orderInFlight} order request(s) finish (max 60s).`); setTimeout(() => { if (restartDeferred) exitForCodeUpdate(); }, 60000).unref(); } return; }
+  exitForCodeUpdate();
+}
+function orderRequestDone() { orderInFlight = Math.max(0, orderInFlight - 1); if (orderInFlight === 0 && restartDeferred) setTimeout(exitForCodeUpdate, 500); }
 async function orderGate(o, opts) {
   if (ACC.isSell(o)) return exitGate(o);
   const L = ACC.limits();
+  // [auditfix2 B6] Gary (X-Edge-Bot: gary) buys: autobet.buysEnabled must be explicitly true, and the master pause must not be on.
+  // Checked first, before any market lookups. Amos's own buys are not affected.
+  if (opts && opts.bot) {
+    const abc = B.config().autobet;
+    if (!abc || abc.buysEnabled !== true) throw new Error('Blocked (Gary): autobet.buysEnabled is not true (Gary buys are off).');
+    if (await masterPaused()) throw new Error('Blocked (Gary): master pause is on (Mac /api/pause).');
+  }
   let m = marketIndex()[o.slug];
   if (!m?.gid) throw new Error('Unknown market: open its game on the board first.');
   const d0 = await gameDetailCached(m.gid); // always resolve the real game state; never assume pre-game
@@ -670,6 +716,8 @@ async function orderGate(o, opts) {
   if (!isLive) m = marketIndex()[o.slug];
   if (isLive) {
     if (!L.liveEnabled) throw new Error('Live betting is switched off (liveEnabled).');
+    // [auditfix2 B6] Gary's live buys follow autobet.liveEnabled (explicit true), not just the top-level liveEnabled.
+    if (opts && opts.bot && !((B.config().autobet || {}).liveEnabled === true)) throw new Error('Blocked (Gary): autobet.liveEnabled is not true (Gary live buys are off).');
     const nba = String(m.gid).startsWith('nba-');
     const d = nba ? await NBA.gameDetail(m.gid) : await gameDetail(m.gid); if (!nba) detailCache.set(m.gid, { t: Date.now(), v: d }); // fresh model + prices right now
     const tr = tracked.get(m.gid); const age = nba ? NBA.priceAge(m.gid) : Date.now() - (tr?.odds?.[tr.odds.length - 1]?.t || 0);
@@ -964,6 +1012,8 @@ const server = http.createServer(async (req, res) => {
     if (u.pathname === '/api/order/preview' && req.method === 'POST') { try { const bot = String(req.headers['x-edge-bot'] || '') === 'gary'; return send(200, await ACC.previewOrder(await readBody(), (o) => orderGate(o, { bot }))); } catch (e) { return send(400, { error: e.message }); } }
     if (u.pathname === '/api/limits') return send(200, ACC.limits());
     if (u.pathname === '/api/order/place' && req.method === 'POST') {
+      orderInFlight++; let orderDoneOnce = false; const orderDone = () => { if (!orderDoneOnce) { orderDoneOnce = true; orderRequestDone(); } };
+      res.on('close', orderDone); // response flushed (or client gone): the restart gate may open
       try {
         const j = await readBody();
         const r = await ACC.placeOrder(j.token);
@@ -1028,7 +1078,7 @@ const server = http.createServer(async (req, res) => {
     send(404, { error: 'not found' });
   } catch (e) { console.error(e); send(502, { error: e.message }); }
 });
-for (const f of ['server.js', 'model.js', 'picks.js', 'books.js', 'account.js', 'summary.js', 'amos-notify.js', 'nba.js', 'idle.js', 'kalshi.js', 'arb-bot.js', 'arb-futures.js', 'arb-exec.js', 'arb-live.js', 'watchdog.js', 'notify-style.js', 'owner.js']) if (fs.existsSync(path.join(__dirname, f))) fs.watch(path.join(__dirname, f), () => { console.log('\n  Code updated, restarting…'); process.exit(75); });
+for (const f of ['server.js', 'model.js', 'picks.js', 'books.js', 'account.js', 'summary.js', 'amos-notify.js', 'nba.js', 'idle.js', 'kalshi.js', 'arb-bot.js', 'arb-futures.js', 'arb-exec.js', 'arb-live.js', 'watchdog.js', 'notify-style.js', 'owner.js']) if (fs.existsSync(path.join(__dirname, f))) fs.watch(path.join(__dirname, f), () => onCodeUpdated());
 server.listen(PORT, () => {
   B.config();
   M.load().catch(e => console.warn('[model]', e.message));
@@ -1036,7 +1086,7 @@ server.listen(PORT, () => {
   recorder();
   NBA.setHeld(heldMap); NBA.loop().catch(e => console.warn('[nba]', e.message));
   startArbBot();
-  require('./watchdog').start({ account: () => accountView(), garySync: () => null, picksProxy: () => null, gameWindow: () => !!pollState.fast, garyStatus: async () => null });
+  require('./watchdog').start({ account: () => accountView(), pnlTrades: pnlTradesForWatchdog, garySync: () => null, picksProxy: () => null, gameWindow: () => !!pollState.fast, garyStatus: async () => null });
   if (ACC.creds().keyId) { ACC.reconcileSpend().catch(e => console.warn('[spend]', e.message)); ACC.reconcileExits().catch(e => console.warn('[exit]', e.message)); }
 });
 // Viewer copies (e.g. Amos's Mac): pull Gary's order list from the production board so Gary vs Amos splits stay right.

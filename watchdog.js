@@ -31,15 +31,39 @@ async function once(H) {
   if (!viewer) { // ===== money checks: logger (prod) only =====
   let acct = null; try { acct = await H.account(); } catch {}
   const tm = x => typeof x.time === 'number' ? x.time : Date.parse(x.time);
-  const pnl = by => (acct?.trades || []).filter(x => x.pnl != null && x.time && chiDay(tm(x)) === day && (x.by || 'Amos') === by).reduce((a, x) => a + x.pnl, 0);
+  // [auditfix2 B9] P&L comes from the FULL snapshot (up to 500 activities, H.pnlTrades), not the 150-row slice the UI gets
+  // (a busy day, e.g. Thanksgiving's 128 trades, dropped its earliest settled losses). If the account can't be read the answer is
+  // "unknown", never $0: during a game window that stops Gary's new buys (transient stop flag, cleared when the account reads again).
+  let full = null; try { full = H.pnlTrades ? await H.pnlTrades() : null; } catch (e) { full = { ok: false, error: e.message }; }
+  const src = full && full.ok ? full.trades : (full ? [] : (acct?.trades || []));
+  const readable = full ? !!full.ok : !!(acct && acct.connected !== false && !acct.error);
+  const pnl = by => (src || []).filter(x => x.pnl != null && x.time && chiDay(tm(x)) === day && (x.by || 'Amos') === by).reduce((a, x) => a + x.pnl, 0);
+  const truncated = !!(full && full.ok && full.trades.length >= 500 && full.trades.length && chiDay(tm(full.trades[full.trades.length - 1])) === day); // oldest returned activity is still today
   const g = pnl('Gary'), a = pnl('Amos');
   const LIVE = require('./arb-live');
   try { await LIVE.settleLocks(); } catch {}
   const arb = (() => { try { return LIVE.todayNumbers(day); } catch { return null; } })();
 
   checks.push({ name: 'Gary loss stop', ok: g > -LIMITS.gary, detail: `${$(g)} today (stop at −$${LIMITS.gary})` });
-  if (g <= -LIMITS.gary) { try { fs.mkdirSync(path.join(__dirname, 'data'), { recursive: true }); fs.writeFileSync(path.join(__dirname, 'data', 'stop-gary.json'), JSON.stringify({ day, t: Date.now(), reason: `Daily loss stop: Gary ${$(g)} today (limit $${LIMITS.gary})` })); } catch {} } // autobet reads this and makes no new buys today
-  if (g <= -LIMITS.gary) await fire('stop-gary', { who: 'gary', verb: 'STOPPED', what: `Gary down ${$(g)} today`, priority: 5, tab: 'results',
+  // [auditfix2 B9] unreadable account during a game window => no new Gary buys (autobet reads data/stop-gary.json, day === today).
+  const STOP_FILE = path.join(__dirname, 'data', 'stop-gary.json');
+  const gameOn = (() => { try { return !!H.gameWindow(); } catch { return false; } })();
+  if (!readable) {
+    checks.push({ name: 'Gary account read', ok: !gameOn, detail: `account unreadable${full && full.error ? ' (' + String(full.error).slice(0, 80) + ')' : ''}${gameOn ? ': game window, Gary buys stopped' : ' (no game on)'}` });
+    if (gameOn) {
+      try { fs.mkdirSync(path.join(__dirname, 'data'), { recursive: true });
+        let cur = null; try { cur = JSON.parse(fs.readFileSync(STOP_FILE, 'utf8')); } catch {}
+        if (!(cur && cur.day === day && !cur.unreadable)) fs.writeFileSync(STOP_FILE, JSON.stringify({ day, t: Date.now(), unreadable: true, reason: 'Gary account unreadable during a game window (daily loss stop cannot be checked)' })); } catch {}
+      await fire('gary-acct-unreadable', { who: 'gary', verb: 'STOPPED', what: "can't read Gary's account", priority: 4, tab: 'results',
+        line1: "The account read failed during a game, so the $10 loss stop can't be checked. No new Gary buys until it reads again.", line2: String(full && full.error || acct && acct.error || '').slice(0, 120) });
+    }
+  } else {
+    // readable again: clear ONLY a transient unreadable stop (never a real loss stop)
+    try { const cur = JSON.parse(fs.readFileSync(STOP_FILE, 'utf8')); if (cur && cur.unreadable === true && g > -LIMITS.gary) fs.unlinkSync(STOP_FILE); } catch {}
+    if (truncated) checks.push({ name: 'Gary P&L window', ok: false, detail: '500 activities all reach back into today: loss total may be under-counted' });
+  }
+  if (readable && g <= -LIMITS.gary) { try { fs.mkdirSync(path.join(__dirname, 'data'), { recursive: true }); fs.writeFileSync(path.join(__dirname, 'data', 'stop-gary.json'), JSON.stringify({ day, t: Date.now(), reason: `Daily loss stop: Gary ${$(g)} today (limit $${LIMITS.gary})` })); } catch {} } // autobet reads this and makes no new buys today
+  if (readable && g <= -LIMITS.gary) await fire('stop-gary', { who: 'gary', verb: 'STOPPED', what: `Gary down ${$(g)} today`, priority: 5, tab: 'results',
     line1: `Gary's settled losses hit the $${LIMITS.gary} daily stop. Tell Gary: no new buys today.`, line2: 'Stop flag written: autobet makes no new buys today (if it reads data/stop-gary.json).' });
   checks.push({ name: 'Arb loss stop', ok: !arb || arb.loss > -LIMITS.arb, detail: arb ? `${$(arb.net)} net today · losses ${$(arb.loss)} (stop at −$${LIMITS.arb})` : 'no data' });
   if (arb && arb.loss <= -LIMITS.arb && !LIVE.halted()) { LIVE.halt(`Daily loss stop: arb losses ${$(arb.loss)} today (limit $${LIMITS.arb}).`, null);

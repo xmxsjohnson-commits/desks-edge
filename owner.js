@@ -67,10 +67,31 @@ function appendGaryOrder(rec) {
     time: rec.time || rec.t || Date.now(),
     score: rec.score != null ? +rec.score : null, // board score at buy time (Hits & misses by score band)
     verdict: rec.verdict || (rec.score != null ? (+rec.score >= 85 ? 'Strong' : +rec.score >= 65 ? 'Lean' : 'Pass') : null),
+    ...(!orderId && rec.status === 'pending' ? { pending: true } : {}), // [auditfix2 B7] written BEFORE the POST; tagged with the order id after
   };
   L.orders.push(entry);
   saveGaryOrders(L);
   return entry;
+}
+
+// [auditfix2 B7] A "pending" row (orderId null) is written before the place POST so the order is Gary's even if the
+// response is lost. These two calls finish it: tag it with the exchange order id, or drop it if the order was refused.
+function tagGaryOrder(slug, time, orderId) {
+  if (!slug || !time || !orderId) return null;
+  const L = loadGaryOrders(); if (L.corrupt) return null;
+  if (L.orders.some((o) => o.orderId && String(o.orderId) === String(orderId))) return L.orders.find((o) => String(o.orderId) === String(orderId));
+  const row = L.orders.find((o) => !o.orderId && o.slug === slug && +o.time === +time);
+  if (!row) return null;
+  row.orderId = String(orderId); delete row.pending;
+  saveGaryOrders(L);
+  return row;
+}
+function dropPendingGaryOrder(slug, time) {
+  const L = loadGaryOrders(); if (L.corrupt) return false;
+  const n = L.orders.length;
+  L.orders = L.orders.filter((o) => !(!o.orderId && o.pending && o.slug === slug && +o.time === +time));
+  if (L.orders.length === n) return false;
+  saveGaryOrders(L); return true;
 }
 
 function garyIndex() {
@@ -107,6 +128,8 @@ module.exports = {
   loadGaryOrders,
   saveGaryOrders,
   appendGaryOrder,
+  tagGaryOrder,
+  dropPendingGaryOrder,
   garyIndex,
   ownerOfOrder,
   ownerOfPosition,
