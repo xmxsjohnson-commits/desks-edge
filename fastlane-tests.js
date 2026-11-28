@@ -44,9 +44,9 @@ const baseDeps = over => ({ cfg: { minLockCents: 2, fastMaxQuoteMs: 1500, fastPa
     const c = fakeClock(), L = FAST.makeLimiter({ rate: 50, now: c.now, sleep: c.sleep }); assert.strictEqual(Math.round(L.rate), 19);
     await Promise.all(Array.from({ length: 300 }, () => L.take())); assert.ok(FAST.maxPerWindow(L.log) < 20, 'max ' + FAST.maxPerWindow(L.log));
     L.setRate('junk'); assert.strictEqual(Math.round(L.rate), 10); L.setRate(1e9); assert.strictEqual(Math.round(L.rate), 19); });
-  await T('limiter: the bot builds one limiter per exchange, Kalshi default 6/s, Polymarket 10/s, and config cannot push either to 20', async () => {
-    assert.notStrictEqual(BOT.LIM.k, BOT.LIM.p); assert.strictEqual(Math.round(BOT.LIM.k.rate), 6); assert.strictEqual(Math.round(BOT.LIM.p.rate), 10);
-    BOT.LIM.k.setRate(40); assert.ok(BOT.LIM.k.rate < 20); BOT.LIM.k.setRate(6); });
+  await T('limiter: the bot builds one limiter per exchange, Kalshi default 5/s, Polymarket 10/s, and config cannot push either to 20', async () => {
+    assert.notStrictEqual(BOT.LIM.k, BOT.LIM.p); assert.strictEqual(Math.round(BOT.LIM.k.rate), 5); assert.strictEqual(Math.round(BOT.LIM.p.rate), 10);
+    BOT.LIM.k.setRate(40); assert.ok(BOT.LIM.k.rate < 20); BOT.LIM.k.setRate(5); });
   await T('limiter: real clock, 25 requests at 19/s take >= 1.2s and stay under 20 per second', async () => {
     const L = FAST.makeLimiter({ rate: 19 }), t0 = Date.now(); await Promise.all(Array.from({ length: 25 }, () => L.take()));
     assert.ok(Date.now() - t0 >= 1200); assert.ok(FAST.maxPerWindow(L.log) < 20); });
