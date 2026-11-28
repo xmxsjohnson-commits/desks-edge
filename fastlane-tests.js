@@ -107,25 +107,47 @@ const baseDeps = over => ({ cfg: { minLockCents: 2, fastMaxQuoteMs: 1500, fastPa
   const spy = () => { const s = { live: 0, paper: 0 }; LIVE.liveTrade = async () => { s.live++; return { status: 'missed', steps: [] }; }; EXEC.paperTrade = async () => { s.paper++; return { label: 'x', contracts: 5, profit: 0.5 }; }; return s; };
   let oppN = 0; const opp = () => { const o = BOT.compare('KXNBAGAME-26NOV29BOSNYK|BOS', 'Boston to win', BOT.kQuote(kMkt(0.45, 0.56)), BOT.pmQuote({ ...pMkt(0.53, 0.55), slug: `nba-bos-ny${++oppN}-2026-11-29` }, false), { game: 'NBA: Boston at New York', league: 'NBA', kind: 'winner', note: '', start: null }); o.k.ticker = TK; assert.ok(o.best.profit > 0.02 && Math.abs(o.gap) <= 0.10); return o; };
   const origLive = LIVE.liveTrade, origPaper = EXEC.paperTrade;
-  await T('paper-only (default): mode live + fast lock -> paper trade, never liveTrade', async () => {
+  await T('paper-only (default): mode live + fast lock -> neither liveTrade nor paperTrade (only would-fire)', async () => {
     resetData(); setCfg({ exec: { mode: 'live', dailyCapUsd: 20, maxPerSideUsd: 3 } }); const s = spy();
-    await BOT.autoTrade([opp()], null, { fast: true, paperOnly: true }); assert.deepStrictEqual(s, { live: 0, paper: 1 }); });
+    await BOT.autoTrade([opp()], null, { fast: true, paperOnly: true }); assert.deepStrictEqual(s, { live: 0, paper: 0 }); });
   await T('paper-only: even if the caller says paperOnly:false, config default (flag unset = on) keeps it paper', async () => {
     resetData(); setCfg({ exec: { mode: 'live', dailyCapUsd: 20, maxPerSideUsd: 3 } }); const s = spy();
-    await BOT.autoTrade([opp()], null, { fast: true, paperOnly: false }); assert.deepStrictEqual(s, { live: 0, paper: 1 }); });
+    await BOT.autoTrade([opp()], null, { fast: true, paperOnly: false }); assert.deepStrictEqual(s, { live: 0, paper: 0 }); });
   await T('paper-only: config fastPaperOnly:false alone is not enough while the fast cycle passes paperOnly:true', async () => {
     resetData(); setCfg({ fastPaperOnly: false, exec: { mode: 'live', dailyCapUsd: 20, maxPerSideUsd: 3 } }); const s = spy();
-    await BOT.autoTrade([opp()], null, { fast: true, paperOnly: true }); assert.deepStrictEqual(s, { live: 0, paper: 1 }); });
+    await BOT.autoTrade([opp()], null, { fast: true, paperOnly: true }); assert.deepStrictEqual(s, { live: 0, paper: 0 }); });
   await T('paper-only: only both off reach liveTrade; the slow pass (no fast opts) is unchanged', async () => {
     resetData(); setCfg({ fastPaperOnly: false, exec: { mode: 'live', dailyCapUsd: 20, maxPerSideUsd: 3 } }); let s = spy();
     await BOT.autoTrade([opp()], null, { fast: true, paperOnly: false }); assert.deepStrictEqual(s, { live: 1, paper: 0 });
     resetData(); setCfg({ exec: { mode: 'live', dailyCapUsd: 20, maxPerSideUsd: 3 } }); s = spy(); await BOT.autoTrade([opp()]); assert.deepStrictEqual(s, { live: 1, paper: 0 }); });
-  await T('paper-only: end to end through the bot fast cycle with mode live -> paper only', async () => {
+  await T('paper-only: end to end through the bot fast cycle with mode live -> no order, no paper fill, recorded as would-fire', async () => {
     resetData(); setCfg({ exec: { mode: 'live', dailyCapUsd: 20, maxPerSideUsd: 3 } }); const s = spy();
     BOT._setPairs([pairRow()]); globalThis.fetch = async u => u.includes('/markets?tickers=') ? res(200, { markets: [kMkt(0.45, 0.57)] }) : u.includes('/v1/markets?slug=') ? res(200, { markets: [pMkt(0.60, 0.62)] }) : res(500, {});
-    const r = await BOT.fastCycle(); assert.strictEqual(r.fired.length, 1); assert.deepStrictEqual(s, { live: 0, paper: 1 });
-    assert.strictEqual(BOT._state().games.fast.paperOnly, true); assert.ok(BOT._state().games.opps.some(o => o.fast)); });
+    const r = await BOT.fastCycle(); assert.strictEqual(r.fired.length, 1); assert.deepStrictEqual(s, { live: 0, paper: 0 });
+    assert.strictEqual(BOT._state().games.fast.paperOnly, true); assert.ok(BOT._state().games.fast.wouldFire.some(w => w.label === 'Boston to win')); assert.ok(BOT._state().games.opps.some(o => o.fast)); });
   LIVE.liveTrade = origLive; EXEC.paperTrade = origPaper;
+
+  console.log('reviewer adversarial tests (A1, B2, G1, G2)');
+  const fresh = () => { CUR = `nba-bos-ny-fresh${++oppN}-2026-11-29`; return CUR; }; let CUR = SLUG;
+  const advOpp = () => { const o = BOT.compare('KXNBAGAME-26NOV29BOSNYK|BOS', 'Boston to win', BOT.kQuote(kMkt(0.45, 0.56)), BOT.pmQuote({ ...pMkt(0.53, 0.55), slug: CUR }, false), { game: 'NBA: Boston at New York', league: 'NBA', kind: 'winner', note: '', start: null }); assert.ok(o.best.profit > 0.02); return o; };
+  const advWorld = () => { const W = { buys: 0, pmPosts: 0, kPos: 0 };
+    globalThis.fetch = async (u, o = {}) => {
+      if (u.includes('/orderbook')) return res(200, { orderbook_fp: { no_dollars: [['0.55', '100']], yes_dollars: [['0.44', '100']] } });
+      if (u.includes('/book')) return res(200, { marketData: { bids: [{ px: { value: '0.53' }, qty: '100' }], offers: [{ px: { value: '0.55' }, qty: '100' }] } });
+      if (/\/markets\/KX[^/?]+$/.test(u)) return res(200, { market: { exchange_index: 0 } });
+      if (u.includes('/portfolio/balance')) return res(200, { balance_breakdown: [{ exchange_index: 0, balance: 100 }] });
+      if (u.includes('/portfolio/positions')) return res(200, { market_positions: W.kPos ? [{ ticker: TK, position_fp: String(W.kPos) }] : [] });
+      if (u.includes('/portfolio/events/orders')) { const b = JSON.parse(o.body); if (b.reduce_only) { W.kPos -= +b.count; return res(200, { order: { order_id: 'k2', fill_count: b.count, remaining_count: '0', average_fill_price: '0.41' } }); } W.buys++; W.kPos += +b.count; return res(200, { order: { order_id: 'k1', fill_count: b.count, remaining_count: '0' } }); }
+      if (u.includes('/markets?tickers=')) return res(200, { markets: [kMkt(0.45, 0.56)] });
+      if (u.includes('/v1/markets?slug=')) return res(200, { markets: [{ ...pMkt(0.53, 0.55), slug: decodeURIComponent(u.split('slug=')[1].split('&')[0]) }] });
+      throw new Error('unmocked ' + u); };
+    ACC._get = async () => ({ balances: [{ buyingPower: { value: '100' } }] }); ACC._post = async p => { if (p === '/v1/orders') { W.pmPosts++; return { id: 'p' + W.pmPosts }; } return {}; };
+    ACC.fetchOrder = async id => ({ id, state: 'ORDER_STATE_EXPIRED', cumQuantity: '0', quantity: '6' }); ACC.qtyAvailable = async () => ({ side: 'no', held: 0 }); return W; };
+  await T('A1 starvation: a fast lock (paper-only, live mode) leaves no paper fill and no slugHits, so the later slow LIVE trade on the same market still buys', async () => {
+    fresh(); resetData(); setCfg({ exec: { mode: 'live', dailyCapUsd: 20, maxPerSideUsd: 3 } }); const W = advWorld(); EXEC.paperTrade = origPaper; LIVE.liveTrade = origLive;
+    await BOT.autoTrade([advOpp()], null, { fast: true, paperOnly: true });
+    assert.ok(!fs.existsSync(path.join(TMP, 'data', 'arb-paper.json')) || JSON.parse(fs.readFileSync(path.join(TMP, 'data', 'arb-paper.json'), 'utf8')).length === 0, 'no paper fill recorded'); assert.strictEqual(W.buys, 0);
+    await BOT.autoTrade([advOpp()]); assert.strictEqual(W.buys, 1, 'slow pass should place the live Kalshi buy, buys=' + W.buys); });
 
   console.log('one leg does not fill (existing arb-live.js path, fully mocked)');
   // Kalshi YES 0.45 fills 6; Polymarket NO fill-or-kill expires (twice: price and 1¢ retry); Artie unwinds Kalshi (or halts if it cannot).
