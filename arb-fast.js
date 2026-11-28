@@ -68,18 +68,23 @@ const chunks = (xs, n) => { const out = []; for (let i = 0; i < xs.length; i += 
 // One re-quote of the tight list. Kalshi: batched GET /markets?tickers=a,b,c (falls back to per-ticker in parallel).
 // Polymarket: batched GET /v1/markets?slug=a&slug=b (same bestBid/bestAsk fields the slow scan reads); any slug it misses
 // is read in parallel from /v1/markets/{slug}/bbo. Every quote is stamped with the time its response arrived.
-async function requote(list, { get, kQuote, pmQuote, compare, now = Date.now, kBatch = 50, pBatch = 20 }) {
-  const t0 = now(), kMk = new Map(), pMk = new Map(), stats = { kReqs: 0, pReqs: 0, errors: [] };
+// Fallback single-market reads (Kalshi per ticker, Polymarket /bbo) are capped per cycle (fallbackMax, default 5 per exchange, config arb.fastFallbackMax),
+// go in ranked order, and use tries=1 (no retries). A Polymarket market whose batch ask is null is skipped: with no ask it cannot be a lock.
+async function requote(list, { get, kQuote, pmQuote, compare, now = Date.now, kBatch = 50, pBatch = 20, fallbackMax = 5 }) {
+  const t0 = now(), kMk = new Map(), pMk = new Map(), stats = { kReqs: 0, pReqs: 0, kFallbacks: 0, pFallbacks: 0, noAskSkipped: 0, errors: [] };
+  const fbMax = Math.max(0, Number.isFinite(+fallbackMax) ? +fallbackMax : 5);
   const tickers = [...new Set(list.map(r => r.k.ticker))], slugs = [...new Set(list.map(r => r.pm.slug))];
   const kSide = Promise.all(chunks(tickers, kBatch).map(async c => {
     stats.kReqs++; let r = null; try { r = await get('k', `/markets?tickers=${c.map(encodeURIComponent).join(',')}&limit=${c.length}`); } catch (e) { stats.errors.push(e.message); }
     const at = now(); for (const m of r?.markets || []) kMk.set(m.ticker, { m, at });
-    await Promise.all(c.filter(t => !kMk.has(t)).map(async t => { stats.kReqs++; try { const x = await get('k', '/markets/' + encodeURIComponent(t)); if (x?.market) kMk.set(t, { m: x.market, at: now() }); } catch (e) { stats.errors.push(e.message); } }));
+    await Promise.all(c.filter(t => !kMk.has(t) && stats.kFallbacks < fbMax && ++stats.kFallbacks).map(async t => { stats.kReqs++; try { const x = await get('k', '/markets/' + encodeURIComponent(t), 1); if (x?.market) kMk.set(t, { m: x.market, at: now() }); } catch (e) { stats.errors.push(e.message); } }));
   }));
   const pSide = Promise.all(chunks(slugs, pBatch).map(async c => {
     stats.pReqs++; let r = null; try { r = await get('p', '/v1/markets?' + c.map(s => 'slug=' + encodeURIComponent(s)).join('&') + `&limit=${c.length}`); } catch (e) { stats.errors.push(e.message); }
-    const at = now(); for (const m of r?.markets || []) if (c.includes(m.slug) && m.bestBidQuote != null && m.bestAskQuote != null) pMk.set(m.slug, { m, at }); // the listing leaves some quotes null that /bbo has: those go to /bbo
-    await Promise.all(c.filter(s => !pMk.has(s)).map(async s => { stats.pReqs++; try { const x = await get('p', `/v1/markets/${encodeURIComponent(s)}/bbo`); const d = x?.marketData;
+    const at = now(), seen = new Map(); for (const m of r?.markets || []) if (c.includes(m.slug)) { seen.set(m.slug, m); if (m.bestBidQuote != null && m.bestAskQuote != null) pMk.set(m.slug, { m, at }); }
+    // the listing leaves some bids null that /bbo has: those (and markets the batch did not return) go to /bbo. Ask null in the batch = skip, no call.
+    const need = c.filter(s => { if (pMk.has(s)) return false; const m = seen.get(s); if (m && m.bestAskQuote == null) { stats.noAskSkipped++; return false; } return true; });
+    await Promise.all(need.filter(() => stats.pFallbacks < fbMax && ++stats.pFallbacks).map(async s => { stats.pReqs++; try { const x = await get('p', `/v1/markets/${encodeURIComponent(s)}/bbo`, 1); const d = x?.marketData;
       if (d) pMk.set(s, { m: { slug: s, bestBidQuote: d.bestBid, bestAskQuote: d.bestAsk, closed: !!d.state && d.state !== 'MARKET_STATE_OPEN' }, at: now() }); } catch (e) { stats.errors.push(e.message); } }));
   }));
   await Promise.all([kSide, pSide]);

@@ -10,7 +10,7 @@ const STATE = path.join(DATA, 'arb-state.json'), LOG = path.join(DATA, 'arb-log.
 const K = 'https://api.elections.kalshi.com/trade-api/v2', G = 'https://gateway.polymarket.us';
 const cfg = () => { try { return JSON.parse(fs.readFileSync(path.join(DIR, 'config.json'), 'utf8')); } catch { return {}; } };
 const arbCfg = () => ({ enabled: true, minLockCents: 2, gapCents: 5, cycleSec: 90, daysAhead: 1, propsWithinHours: 30, futures: true, futuresMin: 15, minAnnualPct: 25,
-  fast: true, fastSec: 4, fastPairs: 50, fastMaxQuoteMs: 1500, fastPaperOnly: true, kalshiRps: 6, pmRps: 10, fastCooldownSec: 25, ...(cfg().arb || {}) }); // fast lane: see arb-fast.js
+  fast: true, fastSec: 4, fastPairs: 50, fastMaxQuoteMs: 1500, fastPaperOnly: true, kalshiRps: 6, pmRps: 10, fastCooldownSec: 25, fastFallbackMax: 5, ...(cfg().arb || {}) }); // fast lane: see arb-fast.js
 const FUT = require('./arb-futures');
 const EXEC = require('./arb-exec');
 const LIVE = require('./arb-live');
@@ -396,7 +396,7 @@ function mergeFast(rows, r) { // fresh quotes into the Artie tab lists (opps / n
 }
 async function fastCycle() {
   const C = arbCfg();
-  const r = await FAST.fastCycle({ cfg: C, get, kQuote, pmQuote, compare, pairs: () => FAST_PAIRS, breaker, halted: () => LIVE.halted(), cooldown: COOL,
+  const r = await FAST.fastCycle({ cfg: C, get, kQuote, pmQuote, compare, pairs: () => FAST_PAIRS, fallbackMax: C.fastFallbackMax, breaker, halted: () => LIVE.halted(), cooldown: COOL,
     fire: async (locks, opts) => { for (const o of locks) annualize(o, [o.start]); await alertLocks(locks, null, opts); } });
   if (r.list) save('games', mergeFast(r.rows, r));
   if (r.fired.length || r.rejected.length) console.log(`[arb fast] ${r.list} pairs in ${r.ms}ms: ${r.fired.length} fired${r.fired.length ? ' (lock->fire ' + r.fired.map(f => f.lockToFireMs + 'ms').join(', ') + ')' : ''}, ${r.rejected.length} rejected`);

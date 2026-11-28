@@ -90,6 +90,17 @@ const baseDeps = over => ({ cfg: { minLockCents: 2, fastMaxQuoteMs: 1500, fastPa
     const calls = []; const get = async (w, p) => { calls.push(p); if (w === 'k') return { markets: [kMkt(0.45, 0.57)] }; if (p.startsWith('/v1/markets?slug=')) return { markets: [{ ...pMkt(0.6, 0.62), bestBidQuote: null }] };
       return { marketData: { bestBid: { value: '0.60' }, bestAsk: { value: '0.62' }, state: 'MARKET_STATE_OPEN' } }; };
     const r = await FAST.requote([pairRow()], { get, kQuote: BOT.kQuote, pmQuote: BOT.pmQuote, compare: BOT.compare }); assert.strictEqual(r.rows.length, 1); assert.ok(calls.some(p => p.endsWith('/bbo'))); });
+  await T('fallback: a market whose batch ask is null is skipped (no /bbo call); a null bid with a real ask still falls back', async () => {
+    const calls = []; const get = async (w, p, tries) => { calls.push([w, p, tries]); if (w === 'k') return { markets: [kMkt(0.45, 0.57)] }; if (p.startsWith('/v1/markets?slug=')) return { markets: [{ ...pMkt(0.6, 0.62), bestAskQuote: null }] }; throw new Error('should not call ' + p); };
+    const r = await FAST.requote([pairRow()], { get, kQuote: BOT.kQuote, pmQuote: BOT.pmQuote, compare: BOT.compare }); assert.strictEqual(r.rows.length, 0); assert.strictEqual(r.stats.noAskSkipped, 1); assert.strictEqual(r.stats.pFallbacks, 0); assert.ok(!calls.some(c => c[1].endsWith('/bbo'))); });
+  await T('fallback: capped per cycle (default 5 per exchange, configurable), ranked order, tries=1 (no retries)', async () => {
+    const rows = Array.from({ length: 12 }, (_, i) => ({ ...pairRow(), key: 'k' + i, k: { ...pairRow().k, ticker: TK + i }, pm: { ...pairRow().pm, slug: SLUG + i } }));
+    const mk = () => { const calls = []; return { calls, get: async (w, p, tries) => { calls.push([w, p, tries]); if (w === 'k' && p.startsWith('/markets?tickers=')) return { markets: [] }; if (w === 'p' && p.startsWith('/v1/markets?slug=')) return { markets: [] }; if (w === 'k') return { market: { ...kMkt(0.45, 0.57), ticker: p.split('/').pop() } }; return { marketData: { bestBid: { value: '0.6' }, bestAsk: { value: '0.62' }, state: 'MARKET_STATE_OPEN' } }; } }; };
+    let m = mk(); let r = await FAST.requote(rows, { get: m.get, kQuote: BOT.kQuote, pmQuote: BOT.pmQuote, compare: BOT.compare });
+    assert.strictEqual(r.stats.pFallbacks, 5); assert.strictEqual(r.stats.kFallbacks, 5); const fb = m.calls.filter(c => /\/bbo$|\/markets\/KX/.test(c[1])); assert.strictEqual(fb.length, 10); assert.ok(fb.every(c => c[2] === 1), 'fallbacks use tries=1');
+    assert.deepStrictEqual(m.calls.filter(c => c[1].endsWith('/bbo')).map(c => c[1].split('/')[3]).sort(), Array.from({ length: 5 }, (_, i) => SLUG + i).sort(), 'the 5 best-ranked slugs');
+    m = mk(); r = await FAST.requote(rows, { get: m.get, kQuote: BOT.kQuote, pmQuote: BOT.pmQuote, compare: BOT.compare, fallbackMax: 2 }); assert.strictEqual(r.stats.pFallbacks, 2);
+    m = mk(); r = await FAST.requote(rows, { get: m.get, kQuote: BOT.kQuote, pmQuote: BOT.pmQuote, compare: BOT.compare, fallbackMax: 0 }); assert.strictEqual(r.stats.pFallbacks + r.stats.kFallbacks, 0); });
   await T('tight list: top 50 by best.profit, futures and long-over games excluded', async () => {
     const rows = Array.from({ length: 80 }, (_, i) => ({ ...pairRow(), key: 'k' + i, best: { profit: i / 1000 } }));
     rows.push({ ...pairRow(), key: 'fut', kind: 'future', best: { profit: 1 } }, { ...pairRow(), key: 'old', start: new Date(Date.now() - 5 * 3600e3).toISOString(), best: { profit: 1 } });
