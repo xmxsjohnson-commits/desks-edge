@@ -6,8 +6,15 @@
   // ---- 4) provisional grades ----
   // A win/loss is provisional when it came from the box score without proof the game was final (finalGame !== true).
   // Polymarket-resolved grades are never provisional. Old grades from before the final-game fix carry no finalGame flag, so they show as provisional.
-  UI.isProvisional = p => !!p && (p.result === 'win' || p.result === 'loss') && (p.provisional === true || (p.gradeSource === 'boxscore' && p.finalGame !== true));
-  UI.resultLabel = p => !p ? '' : !p.result ? 'open' : UI.isProvisional(p) ? p.result + ' (provisional)' : p.result;
+  // Date rule: a box-score grade is final if finalGame is true OR its game date (p.date, else p.t) is before today in America/Chicago. Only today's (or undated) box-score grades without finalGame stay provisional.
+  const chiDayOf = t => { const d = new Date(t); return Number.isNaN(d.getTime()) ? null : d.toLocaleDateString('en-CA', { timeZone: 'America/Chicago' }); };
+  UI.isProvisional = (p, now = Date.now()) => {
+    if (!p || (p.result !== 'win' && p.result !== 'loss')) return false;
+    if (p.provisional === true) return true;
+    if (p.gradeSource !== 'boxscore' || p.finalGame === true) return false;
+    const gd = chiDayOf(p.date != null ? p.date : p.t); return gd == null || gd >= chiDayOf(now);
+  };
+  UI.resultLabel = (p, now) => !p ? '' : !p.result ? 'open' : UI.isProvisional(p, now) ? p.result + ' (provisional)' : p.result;
 
   // ---- 3) top-play cards lead with the calibrated (V2) edge in cents ----
   // edge2 = calibrated chance - price - fee, from score2.js (a fraction, 0.17 = 17 cents per $1 contract).
@@ -71,7 +78,7 @@
   const agg = xs => { const n = xs.length, w = xs.filter(p => p.result === 'win').length, units = xs.reduce((t, p) => t + (+p.profit || 0), 0);
     return { n, w, l: n - w, hit: n ? w / n : null, units: +units.toFixed(2), roi: n ? units / n : null, small: n < 30 }; };
   UI.roiBuckets = (picks, o = {}) => {
-    const all = (picks || []).filter(p => p && (p.result === 'win' || p.result === 'loss') && Number.isFinite(+p.profit)), provisional = all.filter(UI.isProvisional).length;
+    const all = (picks || []).filter(p => p && (p.result === 'win' || p.result === 'loss') && Number.isFinite(+p.profit)), provisional = all.filter(p => UI.isProvisional(p)).length;
     const xs = all.filter(p => !UI.isProvisional(p)).filter(p => !o.sport || UI.sportOf(p) === o.sport);
     const byScore = UI.SCORE_BUCKETS.map(([label, lo, hi]) => ({ label, ...agg(xs.filter(p => p.score >= lo && p.score < hi)) })).filter(r => r.n);
     const bySport = ['nfl', 'nba'].map(sp => ({ label: sp.toUpperCase(), ...agg(xs.filter(p => UI.sportOf(p) === sp)) })).filter(r => r.n);

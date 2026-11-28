@@ -71,5 +71,21 @@ T('roi by sport: explicit sport, else inferred from gid/slug; sport filter optio
   const xs = [R(80, 'win', 1, { sport: 'nba' }), R(80, 'loss', -1, { sport: 'nfl' }), R(80, 'win', 0.4, { sport: undefined, gid: 'nba-401' }), R(80, 'loss', -1, { sport: undefined, gid: '401547', slug: 'nfl-x' })];
   const r = UI.roiBuckets(xs); const sp = Object.fromEntries(r.bySport.map(x => [x.label, x])); assert.strictEqual(sp.NBA.n, 2); assert.strictEqual(sp.NFL.n, 2); near(sp.NBA.roi, 0.7); assert.strictEqual(UI.roiBuckets(xs, { sport: 'nba' }).total.n, 2); });
 T('roi buckets: empty/undefined input is safe', () => { const r = UI.roiBuckets(undefined); assert.strictEqual(r.total.n, 0); assert.deepStrictEqual(r.byScore, []); assert.strictEqual(r.total.roi, null); });
+const CH = (d, h, m) => Date.parse(`${d}T${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:00-06:00`); // Chicago is UTC-6 on these Nov dates
+const NOWC = CH('2026-11-28', 14, 0), bx = (date, o) => ({ result: 'win', gradeSource: 'boxscore', date, ...o });
+T('provisional date rule: yesterday box-score grade without a flag is final', () => { assert.strictEqual(UI.isProvisional(bx('2026-11-27T19:00:00-06:00'), NOWC), false); assert.strictEqual(UI.resultLabel(bx('2026-11-27T19:00:00-06:00'), NOWC), 'win'); });
+T('provisional date rule: today without finalGame is provisional; today with finalGame is final', () => { assert.strictEqual(UI.isProvisional(bx('2026-11-28T12:00:00-06:00'), NOWC), true); assert.strictEqual(UI.isProvisional(bx('2026-11-28T12:00:00-06:00', { finalGame: true }), NOWC), false); });
+T('provisional date rule: Chicago midnight boundary (23:59 yesterday final, 00:00 today provisional; UTC date would say otherwise)', () => {
+  assert.strictEqual(UI.isProvisional(bx(new Date(CH('2026-11-27', 23, 59)).toISOString()), NOWC), false);
+  assert.strictEqual(UI.isProvisional(bx(new Date(CH('2026-11-28', 0, 0)).toISOString()), NOWC), true);
+  assert.strictEqual(UI.isProvisional(bx(new Date(CH('2026-11-27', 20, 0)).toISOString()), CH('2026-11-28', 0, 0)), false); // 02:00 UTC on the 28th is still the 27th in Chicago
+  assert.strictEqual(UI.isProvisional(bx(new Date(CH('2026-11-27', 23, 59)).toISOString()), CH('2026-11-27', 23, 59)), true); // same Chicago day: provisional
+  assert.strictEqual(UI.isProvisional(bx(new Date(CH('2026-11-27', 23, 59)).toISOString()), CH('2026-11-28', 0, 0)), false); });
+T('provisional date rule: Polymarket never provisional; undated box-score stays provisional; falls back to p.t', () => {
+  assert.strictEqual(UI.isProvisional({ result: 'win', gradeSource: 'polymarket', date: '2026-11-28T12:00:00-06:00' }, NOWC), false); assert.strictEqual(UI.isProvisional({ result: 'win', gradeSource: 'boxscore' }, NOWC), true);
+  assert.strictEqual(UI.isProvisional({ result: 'win', gradeSource: 'boxscore', t: CH('2026-11-26', 12, 0) }, NOWC), false); });
+T('roi keeps yesterday-and-older box-score history, drops only today unflagged ones', () => {
+  const r = UI.roiBuckets([{ ...bx('2026-11-20T19:00:00-06:00'), score: 80, profit: 1 }, { ...bx(new Date().toISOString()), score: 80, profit: 1 }, { ...bx(new Date().toISOString(), { finalGame: true }), score: 80, profit: 1 }]);
+  assert.strictEqual(r.total.n, 2); assert.strictEqual(r.provisional, 1); });
 //__MORE__
 console.log(`\n${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);
