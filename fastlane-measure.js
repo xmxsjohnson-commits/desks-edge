@@ -8,6 +8,9 @@ const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'fastmeasure-'));
 for (const f of fs.readdirSync(__dirname)) if (f.endsWith('.js')) fs.copyFileSync(path.join(__dirname, f), path.join(TMP, f));
 fs.mkdirSync(path.join(TMP, 'data'));
 fs.writeFileSync(path.join(TMP, 'config.json'), JSON.stringify({ arb: { notify: false, futures: false, brackets: false, exec: { mode: 'off' } } }));
+// count every response status per exchange (429s especially); read-only GETs only
+const CNT = { k: { n: 0, r429: 0 }, p: { n: 0, r429: 0 } }, _fetch = globalThis.fetch;
+globalThis.fetch = async (u, o) => { const w = String(u).includes('kalshi') ? 'k' : 'p', r = await _fetch(u, o); CNT[w].n++; if (r.status === 429) CNT[w].r429++; return r; };
 const BOT = require(path.join(TMP, 'arb-bot.js')), FAST = require(path.join(TMP, 'arb-fast.js'));
 const N = +process.argv[2] || 5;
 (async () => {
@@ -27,5 +30,6 @@ const N = +process.argv[2] || 5;
   console.log(`fast re-quote: median ${times.sort((a, b) => a - b)[Math.floor(times.length / 2)]}ms, max ${Math.max(...times)}ms`);
   console.log(`lock->fire (quote received -> execution call), ${lat.length} replays: median ${lat[Math.floor(lat.length / 2)].toFixed(3)}ms, max ${lat[lat.length - 1].toFixed(3)}ms`);
   console.log(`limiter peaks (req in any 1s): Kalshi ${FAST.maxPerWindow(BOT.LIM.k.log)}, Polymarket ${FAST.maxPerWindow(BOT.LIM.p.log)}`);
+  console.log(`requests / 429s: Kalshi ${CNT.k.n} / ${CNT.k.r429}, Polymarket ${CNT.p.n} / ${CNT.p.r429}; unmatched in slow pass: ${(st.unmatched || []).length}`);
   fs.rmSync(TMP, { recursive: true, force: true }); process.exit(0);
 })().catch(e => { console.error(e); process.exit(1); });
