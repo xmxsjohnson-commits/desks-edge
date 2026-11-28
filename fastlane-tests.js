@@ -86,6 +86,10 @@ const baseDeps = over => ({ cfg: { minLockCents: 2, fastMaxQuoteMs: 1500, fastPa
   await T('closed Polymarket market or inactive Kalshi market: pair dropped, no fire', async () => {
     let n = 0; const get = async (w, p) => w === 'k' ? { markets: [{ ...kMkt(0.45, 0.57), status: 'closed' }] } : { markets: [pMkt(0.60, 0.62)] };
     const r = await FAST.fastCycle(baseDeps({ get, fire: async () => n++ })); assert.strictEqual(n, 0); assert.strictEqual(r.quoted, 0); });
+  await T('Polymarket batch leaves a quote null -> that slug is read from /bbo instead', async () => {
+    const calls = []; const get = async (w, p) => { calls.push(p); if (w === 'k') return { markets: [kMkt(0.45, 0.57)] }; if (p.startsWith('/v1/markets?slug=')) return { markets: [{ ...pMkt(0.6, 0.62), bestBidQuote: null }] };
+      return { marketData: { bestBid: { value: '0.60' }, bestAsk: { value: '0.62' }, state: 'MARKET_STATE_OPEN' } }; };
+    const r = await FAST.requote([pairRow()], { get, kQuote: BOT.kQuote, pmQuote: BOT.pmQuote, compare: BOT.compare }); assert.strictEqual(r.rows.length, 1); assert.ok(calls.some(p => p.endsWith('/bbo'))); });
   await T('tight list: top 50 by best.profit, futures and long-over games excluded', async () => {
     const rows = Array.from({ length: 80 }, (_, i) => ({ ...pairRow(), key: 'k' + i, best: { profit: i / 1000 } }));
     rows.push({ ...pairRow(), key: 'fut', kind: 'future', best: { profit: 1 } }, { ...pairRow(), key: 'old', start: new Date(Date.now() - 5 * 3600e3).toISOString(), best: { profit: 1 } });

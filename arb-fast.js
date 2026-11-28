@@ -78,7 +78,7 @@ async function requote(list, { get, kQuote, pmQuote, compare, now = Date.now, kB
   }));
   const pSide = Promise.all(chunks(slugs, pBatch).map(async c => {
     stats.pReqs++; let r = null; try { r = await get('p', '/v1/markets?' + c.map(s => 'slug=' + encodeURIComponent(s)).join('&') + `&limit=${c.length}`); } catch (e) { stats.errors.push(e.message); }
-    const at = now(); for (const m of r?.markets || []) if (c.includes(m.slug)) pMk.set(m.slug, { m, at });
+    const at = now(); for (const m of r?.markets || []) if (c.includes(m.slug) && m.bestBidQuote != null && m.bestAskQuote != null) pMk.set(m.slug, { m, at }); // the listing leaves some quotes null that /bbo has: those go to /bbo
     await Promise.all(c.filter(s => !pMk.has(s)).map(async s => { stats.pReqs++; try { const x = await get('p', `/v1/markets/${encodeURIComponent(s)}/bbo`); const d = x?.marketData;
       if (d) pMk.set(s, { m: { slug: s, bestBidQuote: d.bestBid, bestAskQuote: d.bestAsk, closed: !!d.state && d.state !== 'MARKET_STATE_OPEN' }, at: now() }); } catch (e) { stats.errors.push(e.message); } }));
   }));
