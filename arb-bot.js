@@ -36,7 +36,7 @@ const LEAGUES = {
   KXNHLGAME: { lg: 'nhl', name: 'NHL', note: 'Check both count overtime and shootout.' }, KXMLBGAME: { lg: 'mlb', name: 'MLB' }, KXWNBAGAME: { lg: 'wnba', name: 'WNBA' },
   // College: Kalshi series and Polymarket league codes verified on both public APIs 11/28 (e.g. KXNCAAFGAME-26NOV28MASSBGSU = cfb-umass-bowlgr-2026-11-28).
   // College team codes differ between the exchanges (MASS/umass, BGSU/bowlgr), so skip the slug guesses and go straight to the strict both-teams name search.
-  KXNCAAFGAME: { lg: 'cfb', name: 'College FB', slugGuess: false }, KXNCAAMBGAME: { lg: 'cbb', name: 'College BB', slugGuess: false }, KXNCAAWBGAME: { lg: 'wcbb', name: "Women's CBB", slugGuess: false },
+  KXNCAAFGAME: { lg: 'cfb', name: 'College FB', slugGuess: false, college: true }, KXNCAAMBGAME: { lg: 'cbb', name: 'College BB', slugGuess: false, college: true }, KXNCAAWBGAME: { lg: 'wcbb', name: "Women's CBB", slugGuess: false, college: true },
   KXEPLGAME: { lg: 'epl', name: 'EPL' }, KXUCLGAME: { lg: 'ucl', name: 'Champions Lg' }, KXUELGAME: { lg: 'uel', name: 'Europa Lg' }, KXMLSGAME: { lg: 'mls', name: 'MLS' },
   KXLALIGAGAME: { lg: 'lal', name: 'La Liga' }, KXBUNDESLIGAGAME: { lg: 'bun', name: 'Bundesliga' }, KXSERIEAGAME: { lg: 'sea', name: 'Serie A' }, KXLIGUE1GAME: { lg: 'lg1', name: 'Ligue 1' },
 };
@@ -58,7 +58,15 @@ const shiftDate = (d, n) => new Date(Date.parse(d + 'T12:00:00Z') + n * 864e5).t
 
 // Both teams must appear in the other exchange's event title. Princeton vs UNC Wilmington must never pair with Princeton vs St. Thomas.
 const GENERIC = new Set(['the','state','st','univ','university','college','of','and','fc','sc','cf','club','city','united','mn']);
-function teamsMatch(kTitle, pTitle) {
+// College (strict, the default): both teams must match by FULL name, in either order, each Kalshi team to a different Polymarket team.
+// "Michigan at Michigan State" must not match "Michigan vs Ohio State"; "Miami (OH) at Ohio" must not match "Miami vs Ohio State".
+// Kalshi writes "St." for State and Polymarket writes "(W)" after women's teams; both are normalised. Pro leagues pass strict=false (old any-word match).
+const collegeTeam = t => String(t || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/\((w|m)\)/g, ' ').replace(/['’.]/g, '').replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, ' ').trim()
+  .split(' ').filter(Boolean).map((w, i, a) => w === 'st' ? (i === a.length - 1 ? 'state' : 'saint') : w === 'saint' ? 'saint' : w).join(' ');
+const collegeSplit = t => String(t || '').replace(/\s+(winner|wins?)\s*\??\s*$/i, '').split(/\s+(?:vs\.?|at|@|v)\s+/i);
+function teamsMatch(kTitle, pTitle, strict = true) {
+  if (strict) { const k = collegeSplit(kTitle).map(collegeTeam), p = collegeSplit(pTitle).map(collegeTeam);
+    return k.length === 2 && p.length === 2 && k.every(Boolean) && k[0] !== k[1] && ((k[0] === p[0] && k[1] === p[1]) || (k[0] === p[1] && k[1] === p[0])); }
   const teams = String(kTitle || '').replace(/\(.*?\)/g, ' ').split(/\s+(?:vs\.?|at|@|v)\s+/i).map(t => t.toLowerCase().match(/[a-z]{3,}/g) || []);
   if (teams.length !== 2) return false;
   const p = ' ' + String(pTitle || '').toLowerCase().replace(/[^a-z]+/g, ' ') + ' ';
@@ -116,7 +124,7 @@ async function findPmEvent(kev, L, info) {
     const q = String(kev.title || '').replace(/\(.*?\)|[^A-Za-z ]/g, ' ').replace(/\bvs\b|\bat\b/gi, ' ').replace(/\s+/g, ' ').trim();
     const r = await get('p', `/v1/search?query=${encodeURIComponent(q)}&limit=20`).catch(() => null);
     const days = [info.date, shiftDate(info.date, -1), shiftDate(info.date, 1)];
-    const hit = (r?.events || []).find(e => String(e.slug).startsWith(L.lg + '-') && days.some(d => String(e.slug).endsWith(d)) && !e.closed && teamsMatch(kev.title, e.title));
+    const hit = (r?.events || []).find(e => String(e.slug).startsWith(L.lg + '-') && days.some(d => String(e.slug).endsWith(d)) && !e.closed && teamsMatch(kev.title, e.title, !!L.college));
     slug = hit ? hit.slug : null; if (slug) FALLBACK_SLUGS.add(slug);
   }
   pmSlugCache.set(kev.event_ticker, { slug, t: Date.now() });
@@ -157,7 +165,7 @@ async function scanGame(kev, series, L, info, out) {
   if (!slug) { out.unmatched.push(`${L.name}: ${kev.title}`); return; }
   const [km, pe] = await Promise.all([get('k', `/markets?event_ticker=${kev.event_ticker}&limit=50`), get('p', '/v1/events/slug/' + slug)]);
   const ev = pe?.event || pe; if (!ev) return; notePair(slug, kev.event_ticker);
-  if (FALLBACK_SLUGS.has(slug) && !teamsMatch(kev.title, ev.title || '')) { out.unmatched.push(`${L.name}: ${kev.title} (Polymarket event "${ev.title || slug}" is a different game)`); pmSlugCache.set(kev.event_ticker, { slug: null, t: Date.now() }); return; }
+  if (FALLBACK_SLUGS.has(slug) && !teamsMatch(kev.title, ev.title || '', !!L.college)) { out.unmatched.push(`${L.name}: ${kev.title} (Polymarket event "${ev.title || slug}" is a different game)`); pmSlugCache.set(kev.event_ticker, { slug: null, t: Date.now() }); return; }
   const pms = (ev.markets || []).filter(m => m.active !== false && !m.closed && !m.hidden);
   const game = `${L.name}: ${kev.title}`, start = ev.startTime || pms[0]?.gameStartTime || null;
   out.games.push({ league: L.name, title: kev.title, kalshi: kev.event_ticker, pm: slug, start });

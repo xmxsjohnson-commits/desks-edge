@@ -205,6 +205,15 @@ const baseDeps = over => ({ cfg: { minLockCents: 2, fastMaxQuoteMs: 1500, fastPa
     const B = { slugCache: new Map(), slugEvents: new Map(), fallback: new Set() }; assert.strictEqual(FAST.loadSlugCache(f, B, now), 1);
     assert.deepStrictEqual(B.slugCache.get('EV1'), { slug: 's1', t: now }); assert.ok(!B.slugCache.has('EV2') && !B.slugCache.has('EV3')); assert.ok(B.fallback.has('s1') && !B.fallback.has('s3')); assert.ok(B.slugEvents.get('s1').has('EV1'));
     assert.strictEqual(FAST.loadSlugCache(path.join(TMP, 'nope.json'), B), 0); });
+  await T('G1 teamsMatch: Miami (OH) at Ohio must NOT match Miami Hurricanes vs Ohio State', async () => { assert.strictEqual(BOT.teamsMatch('Miami (OH) at Ohio Winner?', 'Miami Hurricanes vs. Ohio State Buckeyes'), false); });
+  await T('G2 teamsMatch: Michigan at Michigan State must NOT match Michigan vs Ohio State', async () => { assert.strictEqual(BOT.teamsMatch('Michigan at Michigan State', 'Michigan Wolverines vs. Ohio State Buckeyes'), false); });
+  await T('college strict matching: same game in either order, St./State, (W) and apostrophes normalise; look-alike schools never match', async () => {
+    const yes = [['UMass vs Bowling Green', 'UMass vs. Bowling Green'], ['Michigan at Michigan State', 'Michigan State vs. Michigan'], ['Miami (OH) at Ohio', 'Miami (OH) vs. Ohio'], ['Kansas vs Oklahoma St.', 'Kansas vs. Oklahoma State'], ['Harvard vs Pittsburgh', 'Harvard (W) vs. Pittsburgh (W)'], ["Columbia vs Hawai'i", 'Columbia (W) vs. Hawaii (W)']];
+    const no = [['Michigan at Michigan State', 'Michigan vs. Ohio State'], ['Miami at Ohio State', 'Miami (OH) vs. Ohio State'], ['UMass Lowell vs American', 'UMass vs. American'], ['Princeton vs UNC Wilmington', 'Princeton vs. St. Thomas'], ['Michigan vs Michigan', 'Michigan vs. Michigan State']];
+    for (const [a, b] of yes) assert.strictEqual(BOT.teamsMatch(a, b), true, a + ' | ' + b); for (const [a, b] of no) assert.strictEqual(BOT.teamsMatch(a, b), false, a + ' | ' + b); });
+  await T('pro leagues keep the old any-word match (strict=false); only the three college leagues are strict', async () => {
+    assert.strictEqual(BOT.teamsMatch('Boston at New York', 'Boston Celtics vs. New York Knicks', false), true);
+    for (const s of ['KXNCAAFGAME', 'KXNCAAMBGAME', 'KXNCAAWBGAME']) assert.strictEqual(BOT.LEAGUES[s].college, true); assert.ok(!BOT.LEAGUES.KXNBAGAME.college); });
   await T('college leagues present with verified codes, slug guesses off (strict name search)', async () => {
     for (const [s, lg] of [['KXNCAAFGAME', 'cfb'], ['KXNCAAMBGAME', 'cbb'], ['KXNCAAWBGAME', 'wcbb']]) { assert.strictEqual(BOT.LEAGUES[s].lg, lg); assert.strictEqual(BOT.LEAGUES[s].slugGuess, false); } });
   await T('sacred files: caps, 2x depth check, minimums and breaker text unchanged in arb-live.js / arb-exec.js', async () => {
