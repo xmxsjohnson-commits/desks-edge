@@ -191,7 +191,7 @@ function applyResolution(p, res, boxPlayer, opts) {
   if (boxPlayer && gameFinal) {
     const v = boxPlayer.stats?.[p.stat] ?? 0;
     const hit = v >= p.line, won = p.side === 'yes' ? hit : !hit;
-    setWinLoss(p, won, { final: v, gradeSource: 'boxscore' });
+    setWinLoss(p, won, { final: v, gradeSource: 'boxscore', finalGame: true });
     return 'boxscore';
   }
   // Never void just because the box-score lookup missed. Leave pending so a later PM resolve can grade it.

@@ -500,7 +500,7 @@ function applyResolution(p, res, boxPlayer, opts) {
     const v = boxPlayer.stats?.[p.stat];
     if (v != null) {
       const hit = v >= p.line, won = p.side === 'yes' ? hit : !hit;
-      setWinLoss(p, won, { final: v, gradeSource: 'boxscore' });
+      setWinLoss(p, won, { final: v, gradeSource: 'boxscore', finalGame: true });
       return 'boxscore';
     }
   }
