@@ -97,6 +97,8 @@ async function requote(list, { get, kQuote, pmQuote, compare, now = Date.now, kB
   return { rows, stats };
 }
 
+// per-market cooldown after a fast fire: arb.fastCooldownSec, default 25s, clamped to 20-30s
+const cooldownMs = C => Math.min(30, Math.max(20, Number.isFinite(+C.fastCooldownSec) && +C.fastCooldownSec > 0 ? +C.fastCooldownSec : 25)) * 1000;
 // One fast-lane cycle. deps: pairs() -> matched rows from the last slow pass; fire(locks, opts) -> arb-bot's alertLocks;
 // breaker() -> reason string or null; halted() -> truthy when Artie is halted; cfg = arb config.
 async function fastCycle(deps) {
@@ -106,22 +108,24 @@ async function fastCycle(deps) {
   const { rows, stats } = await requote(list, deps);
   const minLock = (+C.minLockCents || 2) / 100, maxAge = Math.max(250, +C.fastMaxQuoteMs || 1500);
   const locks = rows.filter(r => r.best.profit >= minLock).sort((a, b) => b.best.profit - a.best.profit);
-  const fired = [], rejected = [], ok = [];
+  const fired = [], rejected = [], ok = []; let cooling = 0;
   if (locks.length) {
     const stop = deps.halted && deps.halted() ? 'halted' : deps.breaker ? deps.breaker() : null;
     for (const r of locks) {
-      const age = now() - r.quotedAt;
+      const age = now() - r.quotedAt, cd = cooldownMs(C), mk = r.pm.slug;
+      if (!stop && deps.cooldown && now() - (deps.cooldown.get(mk) || 0) < cd) { cooling++; continue; } // fired recently (filled, skipped or missed): not again every 4s
       if (stop) rejected.push({ key: r.key, label: r.label, why: String(stop) });
       else if (age > maxAge) rejected.push({ key: r.key, label: r.label, why: `stale quote: ${age}ms old (max ${maxAge}ms)` });
       else ok.push(r);
     }
     if (ok.length) {
       const firedAt = now();
+      if (deps.cooldown) { for (const r of ok) deps.cooldown.set(r.pm.slug, firedAt); for (const [k, t] of deps.cooldown) if (firedAt - t > 3600e3) deps.cooldown.delete(k); }
       for (const r of ok) { r.firedAt = firedAt; r.lockToFireMs = firedAt - r.receivedAt; fired.push({ key: r.key, label: r.label, cents: +(r.best.profit * 100).toFixed(1), lockToFireMs: r.lockToFireMs }); }
       await deps.fire(ok, { fast: true, paperOnly: C.fastPaperOnly !== false });
     }
   }
-  return { t: t0, ms: now() - t0, list: list.length, quoted: rows.length, locks: locks.length, fired, rejected, rows, stats };
+  return { t: t0, ms: now() - t0, list: list.length, quoted: rows.length, locks: locks.length, fired, rejected, cooling, rows, stats };
 }
 
 // fast mode decision used by arb-bot autoTrade: a fast-lane lock is paper unless BOTH the caller and config say otherwise
@@ -130,4 +134,4 @@ function fastMode(mode, opts, arbConfig) {
   return opts.paperOnly === false && arbConfig && arbConfig.fastPaperOnly === false ? 'live' : 'paper';
 }
 
-module.exports = { HARD_CAP_RPS, clampRate, makeLimiter, maxPerWindow, makeGet, saveSlugCache, loadSlugCache, tightList, requote, fastCycle, fastMode };
+module.exports = { cooldownMs, HARD_CAP_RPS, clampRate, makeLimiter, maxPerWindow, makeGet, saveSlugCache, loadSlugCache, tightList, requote, fastCycle, fastMode };

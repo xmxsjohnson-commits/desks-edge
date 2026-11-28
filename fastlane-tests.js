@@ -143,6 +143,15 @@ const baseDeps = over => ({ cfg: { minLockCents: 2, fastMaxQuoteMs: 1500, fastPa
       throw new Error('unmocked ' + u); };
     ACC._get = async () => ({ balances: [{ buyingPower: { value: '100' } }] }); ACC._post = async p => { if (p === '/v1/orders') { W.pmPosts++; return { id: 'p' + W.pmPosts }; } return {}; };
     ACC.fetchOrder = async id => ({ id, state: 'ORDER_STATE_EXPIRED', cumQuantity: '0', quantity: '6' }); ACC.qtyAvailable = async () => ({ side: 'no', held: 0 }); return W; };
+  await T('cooldown unit: same market blocked for 25s (clamped 20-30s), other markets and later cycles fire', async () => {
+    assert.strictEqual(FAST.cooldownMs({}), 25000); assert.strictEqual(FAST.cooldownMs({ fastCooldownSec: 5 }), 20000); assert.strictEqual(FAST.cooldownMs({ fastCooldownSec: 99 }), 30000); assert.strictEqual(FAST.cooldownMs({ fastCooldownSec: 22 }), 22000);
+    const c = fakeClock(), cd = new Map(); let n = 0; const deps = baseDeps({ now: c.now, cooldown: cd, get: mockGet(), fire: async () => n++ });
+    await FAST.fastCycle(deps); c.t += 4000; const r2 = await FAST.fastCycle(deps); assert.strictEqual(n, 1); assert.strictEqual(r2.cooling, 1); c.t += 4000; await FAST.fastCycle(deps); assert.strictEqual(n, 1);
+    c.t += 20000; await FAST.fastCycle(deps); assert.strictEqual(n, 2, 'fires again after 25s'); });
+  await T('B2 cooldown: after a skipped lock the fast lane does not re-fire the same market every cycle', async () => {
+    fresh(); resetData(); setCfg({ fastPaperOnly: false, exec: { mode: 'live', dailyCapUsd: 20, maxPerSideUsd: 3 } }); advWorld();
+    let n = 0; LIVE.liveTrade = async () => { n++; return { skipped: 'Polymarket depth 3 < 2x 6 contracts' }; };
+    BOT._setPairs([advOpp()]); for (let i = 0; i < 3; i++) await BOT.fastCycle(); LIVE.liveTrade = origLive; assert.strictEqual(n, 1, 'liveTrade re-attempted ' + n + ' times in 3 fast cycles'); });
   await T('A1 starvation: a fast lock (paper-only, live mode) leaves no paper fill and no slugHits, so the later slow LIVE trade on the same market still buys', async () => {
     fresh(); resetData(); setCfg({ exec: { mode: 'live', dailyCapUsd: 20, maxPerSideUsd: 3 } }); const W = advWorld(); EXEC.paperTrade = origPaper; LIVE.liveTrade = origLive;
     await BOT.autoTrade([advOpp()], null, { fast: true, paperOnly: true });
