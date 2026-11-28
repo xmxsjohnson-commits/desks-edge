@@ -57,5 +57,19 @@ T('ladders: different stat, game or market never merge; no pid/stat/gid stays si
   assert.strictEqual(UI.ladderKey({ pid: 'p1', stat: 'pts', gid: 'g1' }), 'polymarket|g1|p1|pts'); assert.strictEqual(UI.ladderKey({ pid: 'p1' }), null); });
 T('ladders: lead falls back to V1 score without edge2; empty input is safe; input not mutated', () => {
   const inp = [P(20, { score: 70 }), P(25, { score: 88 })], copy = JSON.stringify(inp); const g = UI.groupLadders(inp); assert.strictEqual(g[0].line, 25); assert.strictEqual(JSON.stringify(inp), copy); assert.deepStrictEqual(UI.groupLadders(null), []); });
+const R = (score, result, profit, o) => ({ score, result, profit, gradeSource: 'polymarket', sport: 'nba', ...o });
+T('roi buckets: groups by V1 score, ROI = mean profit per $1, W-L and units', () => {
+  const r = UI.roiBuckets([R(92, 'win', 1.0), R(95, 'loss', -1.0), R(81, 'win', 0.5), R(66, 'loss', -1.0), R(66, 'loss', -1.0), R(70, 'win', 1.5)]);
+  const by = Object.fromEntries(r.byScore.map(x => [x.label, x])); assert.deepStrictEqual([by['90+'].n, by['90+'].w, by['90+'].l, by['90+'].units, by['90+'].roi], [2, 1, 1, 0, 0]);
+  assert.strictEqual(by['80–84'].roi, 0.5); assert.strictEqual(by['65–74'].n, 3); near(by['65–74'].roi, -0.5 / 3); assert.strictEqual(by['65–74'].small, true); assert.strictEqual(r.total.n, 6); });
+T('roi buckets: boundaries 65/75/80/85/90 land in the upper bucket; under-65 kept', () => {
+  const r = UI.roiBuckets([65, 75, 80, 85, 90, 64.9].map(s => R(s, 'win', 1))); assert.deepStrictEqual(r.byScore.map(x => x.label), ['90+', '85–89', '80–84', '75–79', '65–74', 'under 65']); assert.ok(r.byScore.every(x => x.n === 1)); });
+T('roi buckets: provisional, open, void and non-numeric profit are excluded (provisional counted separately)', () => {
+  const r = UI.roiBuckets([R(90, 'win', 1), R(90, 'win', 1, { gradeSource: 'boxscore' }), R(90, 'win', 1, { gradeSource: 'boxscore', finalGame: true }), R(90, null, null), R(90, 'void', 0), R(90, 'win', NaN), null]);
+  assert.strictEqual(r.total.n, 2); assert.strictEqual(r.provisional, 1); });
+T('roi by sport: explicit sport, else inferred from gid/slug; sport filter option', () => {
+  const xs = [R(80, 'win', 1, { sport: 'nba' }), R(80, 'loss', -1, { sport: 'nfl' }), R(80, 'win', 0.4, { sport: undefined, gid: 'nba-401' }), R(80, 'loss', -1, { sport: undefined, gid: '401547', slug: 'nfl-x' })];
+  const r = UI.roiBuckets(xs); const sp = Object.fromEntries(r.bySport.map(x => [x.label, x])); assert.strictEqual(sp.NBA.n, 2); assert.strictEqual(sp.NFL.n, 2); near(sp.NBA.roi, 0.7); assert.strictEqual(UI.roiBuckets(xs, { sport: 'nba' }).total.n, 2); });
+T('roi buckets: empty/undefined input is safe', () => { const r = UI.roiBuckets(undefined); assert.strictEqual(r.total.n, 0); assert.deepStrictEqual(r.byScore, []); assert.strictEqual(r.total.roi, null); });
 //__MORE__
 console.log(`\n${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);

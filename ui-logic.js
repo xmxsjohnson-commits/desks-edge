@@ -64,5 +64,19 @@
     return out.map(g => g.rungs ? { ...g.lead, _rungs: g.rungs.slice().sort((a, b) => (a.line - b.line) || String(a.side).localeCompare(String(b.side))) } : g);
   };
 
+  // ---- 6) Results: ROI by V1 score bucket and by sport ----
+  // Only graded win/loss picks that are NOT provisional. ROI = mean profit per $1 staked (p.profit is already per $1, net of fee). Rows with n < 30 are flagged small.
+  UI.SCORE_BUCKETS = [['90+', 90, Infinity], ['85–89', 85, 90], ['80–84', 80, 85], ['75–79', 75, 80], ['65–74', 65, 75], ['under 65', -Infinity, 65]];
+  UI.sportOf = p => p && (p.sport === 'nba' || p.sport === 'nfl' ? p.sport : /^nba/i.test(String(p.gid || p.slug || '')) ? 'nba' : 'nfl');
+  const agg = xs => { const n = xs.length, w = xs.filter(p => p.result === 'win').length, units = xs.reduce((t, p) => t + (+p.profit || 0), 0);
+    return { n, w, l: n - w, hit: n ? w / n : null, units: +units.toFixed(2), roi: n ? units / n : null, small: n < 30 }; };
+  UI.roiBuckets = (picks, o = {}) => {
+    const all = (picks || []).filter(p => p && (p.result === 'win' || p.result === 'loss') && Number.isFinite(+p.profit)), provisional = all.filter(UI.isProvisional).length;
+    const xs = all.filter(p => !UI.isProvisional(p)).filter(p => !o.sport || UI.sportOf(p) === o.sport);
+    const byScore = UI.SCORE_BUCKETS.map(([label, lo, hi]) => ({ label, ...agg(xs.filter(p => p.score >= lo && p.score < hi)) })).filter(r => r.n);
+    const bySport = ['nfl', 'nba'].map(sp => ({ label: sp.toUpperCase(), ...agg(xs.filter(p => UI.sportOf(p) === sp)) })).filter(r => r.n);
+    return { byScore, bySport, total: agg(xs), provisional };
+  };
+
   if (typeof module !== 'undefined' && module.exports) module.exports = UI; else root.UI = UI;
 })(typeof window !== 'undefined' ? window : globalThis);
