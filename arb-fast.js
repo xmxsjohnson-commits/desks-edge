@@ -1,0 +1,133 @@
+'use strict';
+// arb-fast.js — Artie's fast lane (phase 1).
+// The slow discovery scan in arb-bot.js finds and matches Kalshi <-> Polymarket pairs (about 130s a pass).
+// This module re-quotes only the ~50 matched pairs closest to locking every few seconds and hands a lock straight to
+// arb-bot's existing execution path (alertLocks -> autoTrade -> paperTrade / liveTrade). It never places an order itself.
+// Paper-only by default: while config arb.fastPaperOnly is not false, a fast-lane lock can only ever be paper-traded.
+// Caps, the 2x Polymarket depth check, the breaker and the 5-contract / $0.10 minimums all stay in arb-live/arb-exec, untouched.
+const fs = require('fs');
+
+// ---------- per-exchange token-bucket limiter (burst 1: evenly spaced slots, so no 1s window can exceed the rate) ----------
+const HARD_CAP_RPS = 19; // both exchanges: never 20 req/s or more, whatever the config says
+const clampRate = r => Math.min(HARD_CAP_RPS, Math.max(0.5, Number.isFinite(+r) && +r > 0 ? +r : 10));
+function makeLimiter({ rate = 10, now = () => Date.now(), sleep = ms => new Promise(r => setTimeout(r, ms)) } = {}) {
+  let gap = 1000 / clampRate(rate), next = 0, pausedUntil = 0;
+  const log = [];
+  return {
+    get rate() { return 1000 / gap; },
+    setRate(r) { gap = 1000 / clampRate(r); },
+    async take() { // reserve the next slot synchronously, then wait for it: safe under any amount of concurrency
+      const t = now(), slot = Math.max(t, next, pausedUntil); next = slot + gap;
+      if (slot > t) await sleep(slot - t);
+      log.push(slot); if (log.length > 1000) log.splice(0, log.length - 1000);
+      return slot;
+    },
+    backoff(ms) { pausedUntil = Math.max(pausedUntil, now() + ms); }, // a 429 pauses every caller on this exchange
+    log,
+  };
+}
+const maxPerWindow = (times, win = 1000) => { const t = [...times].sort((a, b) => a - b); let best = 0, j = 0; for (let i = 0; i < t.length; i++) { while (t[i] - t[j] >= win) j++; best = Math.max(best, i - j + 1); } return best; };
+
+// rate-limited public GET with the old 429 backoff (2.5s, 3 tries), now per exchange
+function makeGet({ fetchFn = (...a) => fetch(...a), bases, limiters, backoffMs = 2500, timeoutMs = 15000 }) {
+  return async function get(which, p, tries = 3) {
+    const lim = limiters[which]; await lim.take();
+    const r = await fetchFn(bases[which] + p, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(timeoutMs) });
+    if (r.status === 404) return null;
+    if (r.status === 429 && tries > 1) { lim.backoff(backoffMs); return get(which, p, tries - 1); }
+    if (!r.ok) throw new Error(`${which === 'k' ? 'Kalshi' : 'Polymarket'} ${r.status} ${p.split('?')[0]}`);
+    return r.json();
+  };
+}
+
+// ---------- slug cache on disk (data/arb-slugs.json, gitignored) ----------
+const SLUG_TTL = 48 * 3600e3, NULL_TTL = 6 * 3600e3, PAIR_TTL = 6 * 3600e3;
+function saveSlugCache(file, { slugCache, slugEvents, fallback }, now = Date.now()) {
+  const slugs = [...slugCache].filter(([, v]) => v && now - v.t < (v.slug ? SLUG_TTL : NULL_TTL));
+  const pairs = [...slugEvents].map(([s, m]) => [s, [...m].filter(([, t]) => now - t < PAIR_TTL)]).filter(([, m]) => m.length);
+  const live = new Set(slugs.map(([, v]) => v.slug).filter(Boolean));
+  const tmp = file + '.tmp'; fs.writeFileSync(tmp, JSON.stringify({ v: 1, saved: now, slugs, pairs, fallback: [...fallback].filter(s => live.has(s)) })); fs.renameSync(tmp, file);
+  return slugs.length;
+}
+function loadSlugCache(file, { slugCache, slugEvents, fallback }, now = Date.now()) {
+  let j; try { j = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return 0; }
+  let n = 0;
+  for (const [ev, v] of j.slugs || []) if (v && now - v.t < (v.slug ? SLUG_TTL : NULL_TTL) && !slugCache.has(ev)) { slugCache.set(ev, v); n++; }
+  for (const [s, list] of j.pairs || []) { const m = slugEvents.get(s) || new Map(); for (const [ev, t] of list) if (now - t < PAIR_TTL) m.set(ev, t); if (m.size) slugEvents.set(s, m); }
+  for (const s of j.fallback || []) fallback.add(s);
+  return n;
+}
+
+// ---------- the tight list: matched game/prop pairs closest to locking ----------
+function tightList(rows, n = 50, now = Date.now()) {
+  return (rows || []).filter(r => r && r.kind !== 'future' && r.k?.ticker && r.pm?.slug && r.best && !(r.start && Date.parse(r.start) < now - 4 * 3600e3))
+    .sort((a, b) => b.best.profit - a.best.profit).slice(0, Math.max(1, Math.min(200, +n || 50)));
+}
+const chunks = (xs, n) => { const out = []; for (let i = 0; i < xs.length; i += n) out.push(xs.slice(i, i + n)); return out; };
+
+// One re-quote of the tight list. Kalshi: batched GET /markets?tickers=a,b,c (falls back to per-ticker in parallel).
+// Polymarket: batched GET /v1/markets?slug=a&slug=b (same bestBid/bestAsk fields the slow scan reads); any slug it misses
+// is read in parallel from /v1/markets/{slug}/bbo. Every quote is stamped with the time its response arrived.
+async function requote(list, { get, kQuote, pmQuote, compare, now = Date.now, kBatch = 50, pBatch = 20 }) {
+  const t0 = now(), kMk = new Map(), pMk = new Map(), stats = { kReqs: 0, pReqs: 0, errors: [] };
+  const tickers = [...new Set(list.map(r => r.k.ticker))], slugs = [...new Set(list.map(r => r.pm.slug))];
+  const kSide = Promise.all(chunks(tickers, kBatch).map(async c => {
+    stats.kReqs++; let r = null; try { r = await get('k', `/markets?tickers=${c.map(encodeURIComponent).join(',')}&limit=${c.length}`); } catch (e) { stats.errors.push(e.message); }
+    const at = now(); for (const m of r?.markets || []) kMk.set(m.ticker, { m, at });
+    await Promise.all(c.filter(t => !kMk.has(t)).map(async t => { stats.kReqs++; try { const x = await get('k', '/markets/' + encodeURIComponent(t)); if (x?.market) kMk.set(t, { m: x.market, at: now() }); } catch (e) { stats.errors.push(e.message); } }));
+  }));
+  const pSide = Promise.all(chunks(slugs, pBatch).map(async c => {
+    stats.pReqs++; let r = null; try { r = await get('p', '/v1/markets?' + c.map(s => 'slug=' + encodeURIComponent(s)).join('&') + `&limit=${c.length}`); } catch (e) { stats.errors.push(e.message); }
+    const at = now(); for (const m of r?.markets || []) if (c.includes(m.slug)) pMk.set(m.slug, { m, at });
+    await Promise.all(c.filter(s => !pMk.has(s)).map(async s => { stats.pReqs++; try { const x = await get('p', `/v1/markets/${encodeURIComponent(s)}/bbo`); const d = x?.marketData;
+      if (d) pMk.set(s, { m: { slug: s, bestBidQuote: d.bestBid, bestAskQuote: d.bestAsk, closed: !!d.state && d.state !== 'MARKET_STATE_OPEN' }, at: now() }); } catch (e) { stats.errors.push(e.message); } }));
+  }));
+  await Promise.all([kSide, pSide]);
+  const rows = [];
+  for (const row of list) {
+    const k = kMk.get(row.k.ticker), p = pMk.get(row.pm.slug);
+    if (!k || !p || k.m.status && k.m.status !== 'active' || p.m.closed || p.m.active === false) continue;
+    const kq = { ...kQuote(k.m), rules: row.kRules || '' };
+    const pq = pmQuote({ ...p.m, description: p.m.description || row.pmRules || '' }, !!row.pm.invert);
+    const r = compare(row.key, row.label, kq, pq, { game: row.game, league: row.league, kind: row.kind, note: row.note || '', start: row.start || null });
+    if (!r) continue;
+    rows.push(Object.assign(r, { fast: true, kAt: k.at, pAt: p.at, quotedAt: Math.min(k.at, p.at), receivedAt: Math.max(k.at, p.at) }));
+  }
+  stats.ms = now() - t0;
+  return { rows, stats };
+}
+
+// One fast-lane cycle. deps: pairs() -> matched rows from the last slow pass; fire(locks, opts) -> arb-bot's alertLocks;
+// breaker() -> reason string or null; halted() -> truthy when Artie is halted; cfg = arb config.
+async function fastCycle(deps) {
+  const { cfg: C = {}, now = Date.now } = deps, t0 = now();
+  const list = tightList(deps.pairs(), C.fastPairs ?? 50, t0);
+  if (!list.length) return { t: t0, ms: 0, list: 0, quoted: 0, locks: 0, fired: [], rejected: [], rows: [], stats: null };
+  const { rows, stats } = await requote(list, deps);
+  const minLock = (+C.minLockCents || 2) / 100, maxAge = Math.max(250, +C.fastMaxQuoteMs || 1500);
+  const locks = rows.filter(r => r.best.profit >= minLock).sort((a, b) => b.best.profit - a.best.profit);
+  const fired = [], rejected = [], ok = [];
+  if (locks.length) {
+    const stop = deps.halted && deps.halted() ? 'halted' : deps.breaker ? deps.breaker() : null;
+    for (const r of locks) {
+      const age = now() - r.quotedAt;
+      if (stop) rejected.push({ key: r.key, label: r.label, why: String(stop) });
+      else if (age > maxAge) rejected.push({ key: r.key, label: r.label, why: `stale quote: ${age}ms old (max ${maxAge}ms)` });
+      else ok.push(r);
+    }
+    if (ok.length) {
+      const firedAt = now();
+      for (const r of ok) { r.firedAt = firedAt; r.lockToFireMs = firedAt - r.receivedAt; fired.push({ key: r.key, label: r.label, cents: +(r.best.profit * 100).toFixed(1), lockToFireMs: r.lockToFireMs }); }
+      await deps.fire(ok, { fast: true, paperOnly: C.fastPaperOnly !== false });
+    }
+  }
+  return { t: t0, ms: now() - t0, list: list.length, quoted: rows.length, locks: locks.length, fired, rejected, rows, stats };
+}
+
+// fast mode decision used by arb-bot autoTrade: a fast-lane lock is paper unless BOTH the caller and config say otherwise
+function fastMode(mode, opts, arbConfig) {
+  if (!opts || !opts.fast || mode !== 'live') return mode;
+  return opts.paperOnly === false && arbConfig && arbConfig.fastPaperOnly === false ? 'live' : 'paper';
+}
+
+module.exports = { HARD_CAP_RPS, clampRate, makeLimiter, maxPerWindow, makeGet, saveSlugCache, loadSlugCache, tightList, requote, fastCycle, fastMode };
