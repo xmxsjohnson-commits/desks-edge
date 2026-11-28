@@ -271,7 +271,14 @@ const baseDeps = over => ({ cfg: { minLockCents: 2, fastMaxQuoteMs: 1500, fastPa
     for (const s of ['if (pDepth < 2 * n)', "(+X.minContracts || 5)", '(+X.minLockUsd || 0.10)', "if (spentToday + kCost + pCost > +X.dailyCapUsd) return { skipped: 'daily cap' };"]) assert.ok(live.includes(s), s);
     assert.ok(fs.readFileSync(path.join(__dirname, 'arb-bot.js'), 'utf8').includes("if (bad.length || lost >= 5)")); });
 
+  console.log('lock -> first order POST through liveTrade (mocked exchange)');
+  const LAT = require('./fastlane-latency'); let latZero, latReal;
+  await T('lock-to-first-order, zero-latency mocks: the fast loop reaches liveTrade and the first Kalshi order POST (ladders, depth check, caps, cash, preview, account reads all run first)', async () => {
+    latZero = await LAT.run({ runs: 2, latency: false }); assert.strictEqual(latZero.ok, 2, JSON.stringify(latZero)); assert.ok(latZero.max < 300, 'max ' + latZero.max + 'ms'); });
+  await T('lock-to-first-order, realistic latency mocks (50-90ms per round trip): first order POST well under 1.5s', async () => {
+    latReal = await LAT.run({ runs: 2, latency: true }); assert.strictEqual(latReal.ok, 2, JSON.stringify(latReal)); assert.ok(latReal.max < 1500, 'max ' + latReal.max + 'ms'); });
+
   globalThis.fetch = realFetch; fs.rmSync(TMP, { recursive: true, force: true });
-  console.log(`\n${pass} passed, ${fail} failed` + (lat != null ? `  (mocked lock->fire: ${lat}ms)` : ''));
+  console.log(`\n${pass} passed, ${fail} failed` + (lat != null ? `  (mocked lock->fire: ${lat}ms)` : '') + (latZero ? `  (lock->first order POST via liveTrade: zero-latency median ${latZero.median}ms, realistic-latency median ${latReal?.median}ms)` : ''));
   process.exit(fail ? 1 : 0);
 })();
