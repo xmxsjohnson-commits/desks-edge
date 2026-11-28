@@ -207,6 +207,22 @@ test('lag halt places exactly one Polymarket order (no retry, no sell) and one K
   await run({ reads: [0] }); assert.strictEqual(PM.posts.filter(p => p === '/v1/orders').length, 1); assert.strictEqual(KAL.orders.length, 1);
 });
 
+// ================= soccer team matching (arb-bot.js scanGame) =================
+test('soccer: a side with no team code resolves to the right Kalshi team by name, no throw (was "own.trim is not a function")', async () => {
+  const BOT = require(path.join(SB, 'arb-bot.js'));
+  const kM = (c, t, ya, na) => ({ ticker: 'KXEPLGAME-26NOV29BREPAR-' + c, status: 'active', title: t, yes_ask_dollars: ya, yes_bid_dollars: ya - 0.02, no_ask_dollars: na, no_bid_dollars: na - 0.02 });
+  const pM = (tail, q, team, bid, ask) => ({ slug: 'epl-bre-par-2026-11-29-' + tail, sportsMarketType: 'soccer_full_time_winner', question: q, active: true, bestBidQuote: bid, bestAskQuote: ask, marketSides: [{ long: true, team }, { long: false }] });
+  const ev = { title: 'Brest vs Paris FC', startTime: new Date(Date.now() + 36e5).toISOString(), markets: [
+    pM('brest', 'Will Brest beat Paris FC?', { name: 'Stade Brestois 29', alias: 'Brest' }, 0.40, 0.42), pM('parisfc', 'Will Paris FC beat Brest?', { name: 'Paris FC', alias: 'Paris FC' }, 0.30, 0.32), pM('draw', 'Draw?', null, 0.26, 0.28)] };
+  const kMarkets = [kM('BRE', 'Brest wins', 0.41, 0.60), kM('PAR', 'Paris FC wins', 0.31, 0.70), kM('TIE', 'Draw', 0.27, 0.74)];
+  global.fetch = async url => { const u = String(url), j = u.includes('/markets?event_ticker=') ? { markets: kMarkets } : u.includes('/events/slug/') ? { event: ev } : null;
+    return { ok: !!j, status: j ? 200 : 404, json: async () => j, text: async () => JSON.stringify(j) }; };
+  const out = { games: [], rows: [], unmatched: [] };
+  await BOT.scanGame({ event_ticker: 'KXEPLGAME-26NOV29BREPAR', title: 'Brest vs Paris FC' }, 'KXEPLGAME', { lg: 'epl', name: 'EPL' }, BOT.parseSuffix('KXEPLGAME-26NOV29BREPAR'), out);
+  assert.deepStrictEqual(out.unmatched, []); const pmFor = c => out.rows.find(r => r.k.ticker.endsWith('-' + c))?.pm.slug;
+  assert.strictEqual(pmFor('BRE'), 'epl-bre-par-2026-11-29-brest'); assert.strictEqual(pmFor('PAR'), 'epl-bre-par-2026-11-29-parisfc'); assert.strictEqual(pmFor('TIE'), 'epl-bre-par-2026-11-29-draw');
+});
+
 // ---------- run ----------
 (async () => {
   let pass = 0, fail = 0; const quiet = console.warn; console.warn = () => {};
