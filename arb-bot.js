@@ -10,7 +10,7 @@ const STATE = path.join(DATA, 'arb-state.json'), LOG = path.join(DATA, 'arb-log.
 const K = 'https://api.elections.kalshi.com/trade-api/v2', G = 'https://gateway.polymarket.us';
 const cfg = () => { try { return JSON.parse(fs.readFileSync(path.join(DIR, 'config.json'), 'utf8')); } catch { return {}; } };
 const arbCfg = () => ({ enabled: true, minLockCents: 2, gapCents: 5, cycleSec: 90, daysAhead: 1, propsWithinHours: 30, futures: true, futuresMin: 15, minAnnualPct: 25,
-  fast: true, fastSec: 4, fastPairs: 50, fastMaxQuoteMs: 1500, fastPaperOnly: true, kalshiRps: 10, pmRps: 10, ...(cfg().arb || {}) }); // fast lane: see arb-fast.js
+  fast: true, fastSec: 4, fastPairs: 50, fastMaxQuoteMs: 1500, fastPaperOnly: true, kalshiRps: 6, pmRps: 10, ...(cfg().arb || {}) }); // fast lane: see arb-fast.js
 const FUT = require('./arb-futures');
 const EXEC = require('./arb-exec');
 const LIVE = require('./arb-live');
@@ -19,8 +19,8 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 if (process.send) process.on('disconnect', () => process.exit(0)); // die with the board
 
 // ---------- polite fetch: one token-bucket limiter per exchange, shared by the slow scan and the fast lane ----------
-// Defaults 10 req/s each (config arb.kalshiRps / arb.pmRps), hard-capped at 19/s in arb-fast.js. A 429 pauses that exchange 2.5s, 3 tries.
-const LIM = { k: FAST.makeLimiter({ rate: 10 }), p: FAST.makeLimiter({ rate: 10 }) };
+// Defaults 6 req/s Kalshi (a reviewer saw 38 Kalshi 429s at 10/s) and 10 req/s Polymarket (config arb.kalshiRps / arb.pmRps), hard-capped at 19/s in arb-fast.js. A 429 pauses that exchange 2.5s, 3 tries.
+const LIM = { k: FAST.makeLimiter({ rate: 6 }), p: FAST.makeLimiter({ rate: 10 }) };
 const applyRates = C => { LIM.k.setRate(C.kalshiRps); LIM.p.setRate(C.pmRps); };
 const get = FAST.makeGet({ bases: { k: K, p: G }, limiters: LIM });
 
