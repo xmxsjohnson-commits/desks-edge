@@ -50,4 +50,33 @@ function backtest(picks) {
     old: sort(roiTable(rows, r => band1(r.score)), order1), v2: sort(roiTable(rows, r => band2(r.s2)), order2),
     oldBets: bets(rows.filter(r => r.score >= 85)), v2Bets: bets(rows.filter(r => r.s2 >= 40)) };
 }
-module.exports = { score, refit, backtest, fit: () => FIT, OFF_STATS: [...OFF_STATS], MIN_PRICE };
+
+// ---- V2 top-plays selection (2026-11-27 score review: /workspace/score-review, REPORT.md + backtest.js) ----
+// x = the model's chance that the PICKED side wins (play.pWin; the same pWin the pick log stores). Calibrated chance = a + b*x per sport
+// (full-sample lines from the graded log: NBA n=1101, NFL n=855). edge = calibrated chance - price paid (play.cost = the ask the bet pays) - fee,
+// fee = 0.07*price*(1-price) (the review's fee). A play is a V2 top play when edge >= 15c AND the price is inside the 20-80c band.
+// Note: this is stricter than the review's "raw edge >= 15c" rows, which used the UNcalibrated pWin - price - fee.
+const CAL = { nba: { a: -0.066, b: 0.947 }, nfl: { a: -0.082, b: 0.937 } };
+const TOP_MIN_EDGE = 0.15, TOP_BAND = { lo: 0.20, hi: 0.80 };
+const EPS = 1e-9;
+function calEdge(play, sport) {
+  const F = CAL[sport]; if (!F) return null;
+  const price = +(play.cost ?? play.entry), x = +play.pWin;
+  if (!(price > 0 && price < 1) || !(x > 0)) return null;
+  const pCal = clamp(F.a + F.b * x, 0.01, 0.99), fee = feeOf(price), edge = pCal - price - fee;
+  const inBand = price >= TOP_BAND.lo - EPS && price <= TOP_BAND.hi + EPS;
+  return { pCal: +pCal.toFixed(4), edge: +edge.toFixed(4), fee: +fee.toFixed(4), inBand, pick: inBand && edge >= TOP_MIN_EDGE - EPS };
+}
+// Annotate plays with the V2 numbers (V1 fields untouched). s2 = calibrated edge / 15c, 0-100 (0 outside the band or with no edge).
+function annotateV2(plays, sport) {
+  return (plays || []).map(t => { const c = calEdge(t, sport); if (!c) return { ...t, s2: null };
+    const s2 = !c.inBand || c.edge <= 0 ? 0 : Math.round(clamp(c.edge / TOP_MIN_EDGE, 0, 1) * 100);
+    return { ...t, s2, s2why: !c.inBand ? 'outside the 20–80¢ price band' : c.edge <= 0 ? 'no edge after correcting the model' : '', pCal: c.pCal, edge2: c.edge, v2pick: c.pick }; });
+}
+// Top plays by V2: calibrated edge >= 15c in the 20-80c band, biggest calibrated edge first (ties: higher V1 score). V1 list kept alongside for comparison.
+function selectTopV2(plays, sport, limit = 30) {
+  const all = annotateV2(plays, sport);
+  const top = all.filter(t => t.v2pick).sort((a, b) => b.edge2 - a.edge2 || (b.score || 0) - (a.score || 0)).slice(0, limit);
+  return { top, v1: all.slice().sort((a, b) => (b.score || 0) - (a.score || 0)).slice(0, limit), rule: { minEdge: TOP_MIN_EDGE, band: TOP_BAND, cal: CAL[sport] || null } };
+}
+module.exports = { score, refit, backtest, fit: () => FIT, OFF_STATS: [...OFF_STATS], MIN_PRICE, CAL, TOP_MIN_EDGE, TOP_BAND, calEdge, annotateV2, selectTopV2 };

@@ -134,6 +134,17 @@ function parseBox(sum) {
   return [...players.values()];
 }
 
+// Is the ESPN game final? Missing/unknown status counts as NOT final (fail closed).
+function summaryIsFinal(sum) {
+  const t = sum && sum.header && sum.header.competitions && sum.header.competitions[0] && sum.header.competitions[0].status && sum.header.competitions[0].status.type;
+  return !!(t && (t.state === 'post' || t.completed === true));
+}
+async function fetchBoxGame(gid) {
+  const r = await fetch(`${ESPN}/summary?event=${encodeURIComponent(gid)}`, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(20000) });
+  if (!r.ok) throw new Error(`ESPN summary ${r.status}`);
+  const sum = await r.json();
+  return { players: parseBox(sum), final: summaryIsFinal(sum) };
+}
 async function fetchBoxPlayers(gid) {
   const r = await fetch(`${ESPN}/summary?event=${encodeURIComponent(gid)}`, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(20000) });
   if (!r.ok) throw new Error(`ESPN summary ${r.status}`);
@@ -159,11 +170,14 @@ function setWinLoss(p, won, extra) {
   Object.assign(p, extra || {});
 }
 
-function applyResolution(p, res, boxPlayer) {
+// opts.gameFinal === true is REQUIRED for the box-score fallback (and for stamping p.final): a game that is not final must
+// stay pending, never be graded off a mid-game box score. Fails closed when omitted.
+function applyResolution(p, res, boxPlayer, opts) {
+  const gameFinal = !!(opts && opts.gameFinal === true);
   if (res && res.state === 'resolved' && (res.winner === 'yes' || res.winner === 'no')) {
     const won = p.side === res.winner;
     setWinLoss(p, won, { gradeSource: 'polymarket', pmWinner: res.winner, pmStatus: res.status || 'MARKET_STATUS_RESOLVED' });
-    if (boxPlayer && p.stat && boxPlayer.stats && boxPlayer.stats[p.stat] != null) p.final = boxPlayer.stats[p.stat];
+    if (gameFinal && boxPlayer && p.stat && boxPlayer.stats && boxPlayer.stats[p.stat] != null) p.final = boxPlayer.stats[p.stat];
     return 'polymarket';
   }
   if (res && res.state === 'void') {
@@ -174,7 +188,7 @@ function applyResolution(p, res, boxPlayer) {
     p.pmStatus = res.status || null;
     return 'polymarket-void';
   }
-  if (boxPlayer) {
+  if (boxPlayer && gameFinal) {
     const v = boxPlayer.stats?.[p.stat] ?? 0;
     const hit = v >= p.line, won = p.side === 'yes' ? hit : !hit;
     setWinLoss(p, won, { final: v, gradeSource: 'boxscore' });
@@ -237,11 +251,11 @@ async function fetchResolutions(pickList, detail) {
   return out;
 }
 
-function gradeList(pickList, resolutions, players) {
+function gradeList(pickList, resolutions, players, gameFinal) {
   let n = 0;
   for (const p of pickList) {
     const prev = p.result;
-    const src = applyResolution(p, resolutions[p.slug], findBoxPlayer(players, p));
+    const src = applyResolution(p, resolutions[p.slug], findBoxPlayer(players, p), { gameFinal: gameFinal === true });
     if (p.result !== prev || p.gradeSource) { dirty = true; n++; }
     p.gradeSource = p.gradeSource || (src === 'pending' ? undefined : src);
   }
@@ -276,7 +290,7 @@ async function record(d, notify) {
     if (pending.length) {
       let resolutions = {};
       try { resolutions = await fetchResolutions(pending, d); } catch (e) { console.warn('[picks] pm resolve', e.message); }
-      gradeList(pending, resolutions, d.players || []);
+      gradeList(pending, resolutions, d.players || [], m.state === 'post');
     }
   }
 }
@@ -284,7 +298,8 @@ async function record(d, notify) {
 async function regradeSince(day, opts) {
   const since = String(day || '2026-11-22');
   const force = !!(opts && opts.force);
-  const targets = picks.filter(p => {
+  const list = (opts && opts.picks) || picks;
+  const targets = list.filter(p => {
     const d = pickDay(p);
     if (!d || d < since) return false;
     return force || needsGrade(p);
@@ -294,11 +309,12 @@ async function regradeSince(day, opts) {
     if (!byGid.has(p.gid)) byGid.set(p.gid, []);
     byGid.get(p.gid).push(p);
   }
-  const boxByGid = {};
+  const boxByGid = {}, finalByGid = {};
+  const fetchBox = (opts && opts.fetchBoxGame) || fetchBoxGame, fetchRes = (opts && opts.fetchResolutions) || fetchResolutions;
   const summary = { considered: targets.length, games: byGid.size, pm: 0, pmVoid: 0, box: 0, pending: 0, errors: [] };
   for (const [gid, group] of byGid) {
     let resolutions = {};
-    try { resolutions = await fetchResolutions(group, null); } catch (e) {
+    try { resolutions = await fetchRes(group, null); } catch (e) {
       summary.errors.push(`pm ${gid}: ${e.message}`);
       console.warn('[picks] regrade pm', gid, e.message);
     }
@@ -310,10 +326,10 @@ async function regradeSince(day, opts) {
       return false;
     });
     if (needBox) {
-      try { boxByGid[gid] = await fetchBoxPlayers(gid); } catch (e) {
+      try { const bg = await fetchBox(gid); boxByGid[gid] = (bg && bg.players) || []; finalByGid[gid] = !!(bg && bg.final === true); } catch (e) {
         summary.errors.push(`box ${gid}: ${e.message}`);
         console.warn('[picks] regrade box', gid, e.message);
-        boxByGid[gid] = [];
+        boxByGid[gid] = []; finalByGid[gid] = false;
       }
     }
     for (const p of group) {
@@ -324,7 +340,7 @@ async function regradeSince(day, opts) {
         // PM unavailable: leave existing win/loss, do not invent a void.
         continue;
       }
-      const src = applyResolution(p, res, findBoxPlayer(boxByGid[gid] || [], p));
+      const src = applyResolution(p, res, findBoxPlayer(boxByGid[gid] || [], p), { gameFinal: finalByGid[gid] === true });
       dirty = true;
       if (src === 'polymarket') summary.pm++;
       else if (src === 'polymarket-void') summary.pmVoid++;
@@ -380,5 +396,5 @@ setInterval(() => {
 
 module.exports = {
   record, summary, parsePmResolution, regradeSince, pendingGids, needsGradeGid, needsGrade,
-  eventSlugFromPick, findBoxPlayer, applyResolution, setWinLoss, flushSync, chicagoDay, pickDay,
+  eventSlugFromPick, findBoxPlayer, applyResolution, summaryIsFinal, fetchBoxGame, setWinLoss, flushSync, chicagoDay, pickDay,
 };

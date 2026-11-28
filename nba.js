@@ -348,11 +348,11 @@ function priceAge(gid) { const L = live.get(gid); return L?.priceAt ? Date.now()
 let HELD = () => ({});
 function setHeld(fn) { HELD = fn; }
 
-async function top() {
+async function top(limit = 30) {
   const { games } = await scoreboard();
   const active = games.filter(g => g.state !== 'post');
   const res = await pool(active, 3, g => gameDetailCached(g.id));
-  return res.filter(Boolean).flatMap(d => d.top.map(t => ({ ...t, game: d.meta.short, gid: d.meta.id, state: d.meta.state }))).sort((a, b) => b.score - a.score).slice(0, 30);
+  return res.filter(Boolean).flatMap(d => d.top.map(t => ({ ...t, game: d.meta.short, gid: d.meta.id, state: d.meta.state }))).sort((a, b) => b.score - a.score).slice(0, limit);
 }
 
 // slug -> market info, for order gates, exits, account labels and bet logging (same shape as the NFL index)
@@ -477,11 +477,14 @@ function setWinLoss(p, won, extra) {
   Object.assign(p, extra || {});
 }
 
-function applyResolution(p, res, boxPlayer) {
+// opts.gameFinal === true is REQUIRED for the box-score fallback (and for stamping p.final): a game that is not final must
+// stay pending, never be graded off a mid-game box score (Brunson 20+ NO was marked a win at 2 points). Fails closed when omitted.
+function applyResolution(p, res, boxPlayer, opts) {
+  const gameFinal = !!(opts && opts.gameFinal === true);
   if (res && res.state === 'resolved' && (res.winner === 'yes' || res.winner === 'no')) {
     const won = p.side === res.winner;
     setWinLoss(p, won, { gradeSource: 'polymarket', pmWinner: res.winner, pmStatus: res.status || 'MARKET_STATUS_RESOLVED' });
-    if (boxPlayer && p.stat && boxPlayer.stats && boxPlayer.stats[p.stat] != null) p.final = boxPlayer.stats[p.stat];
+    if (gameFinal && boxPlayer && p.stat && boxPlayer.stats && boxPlayer.stats[p.stat] != null) p.final = boxPlayer.stats[p.stat];
     return 'polymarket';
   }
   if (res && res.state === 'void') {
@@ -493,7 +496,7 @@ function applyResolution(p, res, boxPlayer) {
     p.gradedAt = Date.now();
     return 'polymarket-void';
   }
-  if (boxPlayer) {
+  if (boxPlayer && gameFinal) {
     const v = boxPlayer.stats?.[p.stat];
     if (v != null) {
       const hit = v >= p.line, won = p.side === 'yes' ? hit : !hit;
@@ -563,6 +566,17 @@ async function fetchBoxPlayers(gid) {
   return [...parseBox(sum).values()];
 }
 
+// Is the ESPN game final? Missing/unknown status counts as NOT final (fail closed).
+function summaryIsFinal(sum) {
+  const t = sum && sum.header && sum.header.competitions && sum.header.competitions[0] && sum.header.competitions[0].status && sum.header.competitions[0].status.type;
+  return !!(t && (t.state === 'post' || t.completed === true));
+}
+async function fetchBoxGame(gid) {
+  const espnId = String(gid).replace(/^nba-/, '');
+  const sum = await summary(espnId);
+  return { players: [...parseBox(sum).values()], final: summaryIsFinal(sum) };
+}
+
 async function gradePicks(d) {
   if (!d || !d.meta || d.meta.state !== 'post') return 0;
   const P = loadPicks();
@@ -573,7 +587,7 @@ async function gradePicks(d) {
   let n = 0;
   for (const r of pending) {
     const prev = r.result;
-    const src = applyResolution(r, resolutions[r.slug], findBoxPlayer(d.players || [], r));
+    const src = applyResolution(r, resolutions[r.slug], findBoxPlayer(d.players || [], r), { gameFinal: d.meta.state === 'post' });
     if (r.result !== prev || r.gradeSource) n++;
   }
   if (n) savePicks(P);
@@ -596,11 +610,12 @@ async function regradeSince(day, opts) {
     if (!byGid.has(p.gid)) byGid.set(p.gid, []);
     byGid.get(p.gid).push(p);
   }
-  const boxByGid = {};
+  const boxByGid = {}, finalByGid = {};
+  const fetchBox = (opts && opts.fetchBoxGame) || fetchBoxGame, fetchRes = (opts && opts.fetchResolutions) || fetchResolutions;
   const summary = { considered: targets.length, games: byGid.size, pm: 0, pmVoid: 0, box: 0, pending: 0, errors: [] };
   for (const [gid, group] of byGid) {
     let resolutions = {};
-    try { resolutions = await fetchResolutions(group, null); } catch (e) {
+    try { resolutions = await fetchRes(group, null); } catch (e) {
       summary.errors.push(`pm ${gid}: ${e.message}`);
       console.warn('[nba] regrade pm', gid, e.message);
     }
@@ -612,10 +627,10 @@ async function regradeSince(day, opts) {
       return false;
     });
     if (needBox) {
-      try { boxByGid[gid] = await fetchBoxPlayers(gid); } catch (e) {
+      try { const bg = await fetchBox(gid); boxByGid[gid] = (bg && bg.players) || []; finalByGid[gid] = !!(bg && bg.final === true); } catch (e) {
         summary.errors.push(`box ${gid}: ${e.message}`);
         console.warn('[nba] regrade box', gid, e.message);
-        boxByGid[gid] = [];
+        boxByGid[gid] = []; finalByGid[gid] = false;
       }
     }
     for (const p of group) {
@@ -627,7 +642,7 @@ async function regradeSince(day, opts) {
         summary.pending++;
         continue;
       }
-      const src = applyResolution(p, res, findBoxPlayer(boxByGid[gid] || [], p));
+      const src = applyResolution(p, res, findBoxPlayer(boxByGid[gid] || [], p), { gameFinal: finalByGid[gid] === true });
       if (src === 'polymarket') summary.pm++;
       else if (src === 'polymarket-void') summary.pmVoid++;
       else if (src === 'boxscore') summary.box++;
@@ -676,4 +691,4 @@ setInterval(() => {
 }, 15 * 60e3).unref();
 
 module.exports = { scoreboard, gameDetail, gameDetailCached, top, marketIndex, priceAge, setHeld, pickSummary, loop, LABEL, _profile: profile, _pGE: pGE,
-  regradeSince, needsGrade, parsePmResolution, applyResolution, setWinLoss, findBoxPlayer, fetchResolutions, eventSlugFromPick };
+  regradeSince, needsGrade, parsePmResolution, applyResolution, summaryIsFinal, fetchBoxGame, setWinLoss, findBoxPlayer, fetchResolutions, eventSlugFromPick };

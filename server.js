@@ -940,8 +940,12 @@ const server = http.createServer(async (req, res) => {
       const nfl = picks.filter(p => !isNba(p)), mine = sp === 'nba' ? picks.filter(isNba) : nfl;
       try { if (src === 'full log') S2.refit(nfl); } catch {} // the live v2 fit is NFL's; the NBA view is a test only
       return send(200, { sport: sp, fit: S2.fit(), offStats: S2.OFF_STATS, minPrice: S2.MIN_PRICE, source: src, count: mine.length, backtest: S2.backtest(mine) }); }
-    if (u.pathname === '/api/top') { const sp = u.searchParams.get('sport') === 'nba' ? 'nba' : 'nfl', s2 = xs => sp === 'nba' ? xs : xs.map(t => ({ ...t, ...S2.score(t) }));
-      return send(200, { sport: sp, top: s2(sp === 'nba' ? await NBA.top() : await slateTop()), kalshi: sp === 'nba' ? [] : s2(await slateTop('kalshiTop')), kalshiStatus: KAL.status, updated: Date.now(), books: B.status() }); }
+    if (u.pathname === '/api/top') { const sp = u.searchParams.get('sport') === 'nba' ? 'nba' : 'nfl', vq = u.searchParams.get('v'),
+        v2On = vq === '1' ? false : vq === '2' ? true : sp === 'nba'; // V2 top plays are ON for NBA by default; ?v=1 gives the old V1 list, ?v=2 previews V2 on NFL
+      const s2 = xs => sp === 'nba' ? xs : xs.map(t => ({ ...t, ...S2.score(t) }));
+      if (v2On) { const raw = sp === 'nba' ? await NBA.top(200) : await slateTop(), sel = S2.selectTopV2(raw, sp); // V2 picks from every V1-qualified play (not just V1's top 30)
+        return send(200, { sport: sp, version: 2, rule: sel.rule, top: sel.top, v1: sel.v1, kalshi: sp === 'nba' ? [] : s2(await slateTop('kalshiTop')), kalshiStatus: KAL.status, updated: Date.now(), books: B.status() }); }
+      return send(200, { sport: sp, version: 1, top: s2(sp === 'nba' ? await NBA.top() : await slateTop()), kalshi: sp === 'nba' ? [] : s2(await slateTop('kalshiTop')), kalshiStatus: KAL.status, updated: Date.now(), books: B.status() }); }
     if (u.pathname === '/api/top-old') return send(200, { sport: u.searchParams.get('sport') === 'nba' ? 'nba' : 'nfl', top: u.searchParams.get('sport') === 'nba' ? await NBA.top() : await slateTop(), kalshi: u.searchParams.get('sport') === 'nba' ? [] : await slateTop('kalshiTop'), kalshiStatus: KAL.status, updated: Date.now(), books: B.status() });
     if (u.pathname === '/api/picks' && String(u.searchParams.get('limit') || '').toLowerCase() === 'all') { // full graded log (Gary's box is the logger)
       const v = PICKS_SWR.v || await buildPicks(false), amosSlugs = ((v && v.account && v.account.positions) || []).filter(p => p.by === 'Amos').map(p => p.slug), sport = String(u.searchParams.get('sport') || '').trim().toLowerCase();
