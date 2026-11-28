@@ -278,6 +278,39 @@ const baseDeps = over => ({ cfg: { minLockCents: 2, fastMaxQuoteMs: 1500, fastPa
   await T('lock-to-first-order, realistic latency mocks (50-90ms per round trip): first order POST well under 1.5s', async () => {
     latReal = await LAT.run({ runs: 2, latency: true }); assert.strictEqual(latReal.ok, 2, JSON.stringify(latReal)); assert.ok(latReal.max < 1500, 'max ' + latReal.max + 'ms'); });
 
+  console.log('reviewer round-2 tests R1-R6 (adv-tests.js)');
+  EXEC.paperTrade = origPaper; LIVE.liveTrade = origLive;
+  const opp2 = advOpp, world2 = advWorld;
+  await T('R1 fast cooldown does not block the slow lane: fast fire (forced paper) then slow live trade on the same market still buys', async () => {
+    fresh(); resetData(); setCfg({ exec: { mode: 'live', dailyCapUsd: 20, maxPerSideUsd: 3 } }); const W = world2(); BOT._setPairs([opp2()]);
+    const r = await BOT.fastCycle(); assert.strictEqual(r.fired.length, 1); assert.strictEqual(W.buys, 0);
+    await BOT.autoTrade([opp2()]); assert.strictEqual(W.buys, 1, 'slow live blocked, buys=' + W.buys); });
+  await T('R2 cooldown: second fast cycle inside 25s fires nothing, after 25s fires again (fake clock); clamp 20-30s', async () => {
+    assert.strictEqual(FAST.cooldownMs({}), 25000); assert.strictEqual(FAST.cooldownMs({ fastCooldownSec: 1 }), 20000); assert.strictEqual(FAST.cooldownMs({ fastCooldownSec: 999 }), 30000); assert.strictEqual(FAST.cooldownMs({ fastCooldownSec: 'x' }), 25000); assert.strictEqual(FAST.cooldownMs({ fastCooldownSec: 0 }), 25000);
+    fresh(); let t = 1e12, n = 0; const cool = new Map(); const mk = () => ({ cfg: { minLockCents: 2 }, now: () => t, cooldown: cool, get: async (w) => w === 'k' ? { markets: [kMkt(0.45, 0.56)] } : { markets: [{ ...pMkt(0.53, 0.55), slug: CUR }] }, kQuote: BOT.kQuote, pmQuote: BOT.pmQuote, compare: BOT.compare, pairs: () => [opp2()], breaker: () => null, halted: () => null, fire: async () => n++ });
+    await FAST.fastCycle(mk()); t += 4000; const r2 = await FAST.fastCycle(mk()); assert.strictEqual(n, 1); assert.strictEqual(r2.cooling, 1); t += 22000; await FAST.fastCycle(mk()); assert.strictEqual(n, 2); });
+  await T('R3 cooldown does not hide a halt: halted cycle still reports rejected even while cooling', async () => {
+    fresh(); let t = 1e12; const cool = new Map([[CUR, t]]); const r = await FAST.fastCycle({ cfg: { minLockCents: 2 }, now: () => t, cooldown: cool, get: async (w) => w === 'k' ? { markets: [kMkt(0.45, 0.56)] } : { markets: [{ ...pMkt(0.53, 0.55), slug: CUR }] }, kQuote: BOT.kQuote, pmQuote: BOT.pmQuote, compare: BOT.compare, pairs: () => [opp2()], breaker: () => null, halted: () => ({ x: 1 }), fire: async () => { throw new Error('fired'); } });
+    assert.strictEqual(r.rejected[0].why, 'halted'); });
+  await T('R4 paperTrade: two concurrent calls on one lock -> exactly one paper record; a skip releases the reservation', async () => {
+    fresh(); resetData(); setCfg({ exec: { mode: 'paper', dailyCapUsd: 500, maxPerSideUsd: 3 } }); world2(); const X = { mode: 'paper', maxPerSideUsd: 3, dailyCapUsd: 500, minLockCents: 2 }; const o = { ...opp2(), key: 'r4-unique|BOS' }; // unique key: the paper 'recent' map is keyed by o.key and an earlier test in this shared process already holds the default key
+    const get = async (w, p) => { if (w === 'k') return { orderbook_fp: { no_dollars: [['0.55', '100']], yes_dollars: [['0.44', '100']] } }; return { marketData: { bids: [{ px: { value: '0.53' }, qty: '100' }], offers: [{ px: { value: '0.55' }, qty: '100' }] } }; };
+    const rs = await Promise.all([EXEC.paperTrade(get, o, X), EXEC.paperTrade(get, o, X)]); assert.strictEqual(rs.filter(Boolean).length, 1); assert.strictEqual(JSON.parse(fs.readFileSync(path.join(TMP, 'data', 'arb-paper.json'), 'utf8')).length, 1);
+    const o2 = { ...opp2(), key: 'other|BOS' }; const r1 = await EXEC.paperTrade(get, o2, { ...X, dailyCapUsd: 0.5 }); assert.ok(r1.skipped); const r2 = await EXEC.paperTrade(get, o2, X); assert.ok(r2 && !r2.skipped, 'skip must not reserve'); });
+  await T('R5 paperTrade: a throwing fetch releases the reservation (retry works)', async () => {
+    fresh(); resetData(); const X = { mode: 'paper', maxPerSideUsd: 3, minLockCents: 2 }; const o = { ...opp2(), key: 'thr|BOS' }; let bad = true;
+    const get = async (w) => { if (bad) throw new Error('boom'); if (w === 'k') return { orderbook_fp: { no_dollars: [['0.55', '100']], yes_dollars: [['0.44', '100']] } }; return { marketData: { bids: [{ px: { value: '0.53' }, qty: '100' }], offers: [{ px: { value: '0.55' }, qty: '100' }] } }; };
+    await EXEC.paperTrade(get, o, X).then(() => assert.fail('should throw'), e => assert.match(e.message, /boom/)); bad = false; const r = await EXEC.paperTrade(get, o, X); assert.ok(r && !r.skipped); });
+  const M = (a, b) => BOT.teamsMatch(a, b);
+  for (const [k, p, want, why] of [
+    ['Michigan at Michigan State', 'Michigan Wolverines vs. Ohio State Buckeyes', false, 'shared word'], ['Miami (OH) at Ohio', 'Miami Hurricanes vs. Ohio State Buckeyes', false, 'Miami OH vs Miami'],
+    ['Michigan at Michigan State', 'Michigan vs. Michigan State', true, 'same game, order differs'], ['Michigan State at Michigan', 'Michigan vs. Michigan State', true, 'reverse order'],
+    ['Texas at Texas A&M', 'Texas vs. Texas A&M', true, 'ampersand'], ['Texas at Texas A&M', 'Texas vs. Texas Tech', false, 'Texas A&M vs Tech'],
+    ["St. John's at Villanova", "St. John's vs. Villanova", true, 'saint'], ['Ohio at Ohio St.', 'Ohio vs. Ohio State', true, 'St. = State'], ['Ohio at Kent St.', 'Ohio State vs. Kent State', false, 'Ohio vs Ohio State'],
+    ['Duke at Duke', 'Duke vs. Duke', false, 'identical teams'], ['Boise State at Utah State', 'Utah State vs. Boise State', true, 'state words'], ['Boise State at Utah', 'Utah State vs. Boise State', false, 'Utah vs Utah State'],
+    ['A vs B vs C', 'A vs. B', false, '3 parts'], ['', '', false, 'empty'], ['UMass at Bowling Green Winner?', 'UMass vs. Bowling Green', true, 'Winner? suffix'], ['Alabama at Auburn Winner?', 'Alabama Crimson Tide vs. Auburn Tigers', false, 'nickname = drop (fail-safe)']])
+    await T(`R6 strict college: "${k}" vs "${p}" -> ${want} (${why})`, async () => assert.strictEqual(M(k, p), want));
+
   globalThis.fetch = realFetch; fs.rmSync(TMP, { recursive: true, force: true });
   console.log(`\n${pass} passed, ${fail} failed` + (lat != null ? `  (mocked lock->fire: ${lat}ms)` : '') + (latZero ? `  (lock->first order POST via liveTrade: zero-latency median ${latZero.median}ms, realistic-latency median ${latReal?.median}ms)` : ''));
   process.exit(fail ? 1 : 0);
