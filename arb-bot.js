@@ -192,7 +192,7 @@ async function scanGame(kev, series, L, info, out) {
     for (const m of winners) { const tail = m.slug.split('-').pop(); const side = (m.marketSides || []).find(s => s.long);
       let code = tail === 'draw' ? 'TIE' : null;
       if (!code) { code = kTeams.find(c => c.toLowerCase() === tail) || null;
-        if (!code) { const own = nm(`${side?.team?.name || ''} ${side?.team?.alias || ''} ${side?.team?.abbreviation || ''}`); const hits = own.trim() ? kTeams.filter(c => c !== 'TIE' && nameHit(kOut.get(c)?.title.replace(/ wins?$/i, ''), own)) : [];
+        if (!code) { const own = nm(`${side?.team?.name || ''} ${side?.team?.alias || ''} ${side?.team?.abbreviation || ''}`); const hits = own.length ? kTeams.filter(c => c !== 'TIE' && nameHit(kOut.get(c)?.title.replace(/ wins?$/i, ''), own)) : [];
           code = hits.length === 1 ? hits[0] : null; if (!code) out.unmatched.push(`${L.name}: ${kev.title} (${tail}: team unclear, skipped)`); } } // the question names BOTH teams, so it can't decide (Brest market got paired with Paris FC, 11/26)
       if (code && !pOut.has(code)) pOut.set(code, pmQuote(m, false)); }
   }
@@ -380,4 +380,4 @@ async function main() {
   }
 }
 if (require.main === module) main();
-module.exports = { teamsMatch, liveSafety, breaker, cycle, futuresCycle, parseSuffix, compare, pmQuote, kQuote, lk };
+module.exports = { scanGame, teamsMatch, liveSafety, breaker, cycle, futuresCycle, parseSuffix, compare, pmQuote, kQuote, lk };
