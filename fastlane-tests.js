@@ -62,9 +62,9 @@ const baseDeps = over => ({ cfg: { minLockCents: 2, fastMaxQuoteMs: 1500, fastPa
     const c = fakeClock(), L = { k: FAST.makeLimiter({ rate: 10, now: c.now, sleep: c.sleep }), p: FAST.makeLimiter({ rate: 10, now: c.now, sleep: c.sleep }) };
     const get = FAST.makeGet({ bases: { k: 'K', p: 'P' }, limiters: L, fetchFn: async () => res(429, {}) });
     await assert.rejects(get('k', '/x?a=1'), /Kalshi 429 \/x$/); const t = c.t; L.k.backoff(2500); const slot = await L.k.take(); assert.ok(slot >= t + 2500); });
-  await T('429 + fast cycle: a rate-limited Kalshi batch falls back per ticker and still quotes', async () => {
+  await T('Kalshi batch fails (500): falls back per ticker and still quotes', async () => {
     const c = fakeClock(), L = { k: FAST.makeLimiter({ rate: 10, now: c.now, sleep: c.sleep }), p: FAST.makeLimiter({ rate: 10, now: c.now, sleep: c.sleep }) };
-    const get = FAST.makeGet({ bases: { k: '', p: '' }, limiters: L, fetchFn: async u => u.startsWith('/markets?tickers=') ? res(429, {}) : u.startsWith('/markets/') ? res(200, { market: kMkt(0.45, 0.57) }) : res(200, { markets: [pMkt(0.60, 0.62)] }) });
+    const get = FAST.makeGet({ bases: { k: '', p: '' }, limiters: L, fetchFn: async u => u.startsWith('/markets?tickers=') ? res(500, {}) : u.startsWith('/markets/') ? res(200, { market: kMkt(0.45, 0.57) }) : res(200, { markets: [pMkt(0.60, 0.62)] }) });
     const r = await FAST.requote([pairRow()], { get, kQuote: BOT.kQuote, pmQuote: BOT.pmQuote, compare: BOT.compare, now: c.now });
     assert.strictEqual(r.rows.length, 1); assert.ok(r.stats.kReqs >= 2); assert.ok(FAST.maxPerWindow(L.k.log) <= 10); });
 
@@ -101,6 +101,29 @@ const baseDeps = over => ({ cfg: { minLockCents: 2, fastMaxQuoteMs: 1500, fastPa
     assert.deepStrictEqual(m.calls.filter(c => c[1].endsWith('/bbo')).map(c => c[1].split('/')[3]).sort(), Array.from({ length: 5 }, (_, i) => SLUG + i).sort(), 'the 5 best-ranked slugs');
     m = mk(); r = await FAST.requote(rows, { get: m.get, kQuote: BOT.kQuote, pmQuote: BOT.pmQuote, compare: BOT.compare, fallbackMax: 2 }); assert.strictEqual(r.stats.pFallbacks, 2);
     m = mk(); r = await FAST.requote(rows, { get: m.get, kQuote: BOT.kQuote, pmQuote: BOT.pmQuote, compare: BOT.compare, fallbackMax: 0 }); assert.strictEqual(r.stats.pFallbacks + r.stats.kFallbacks, 0); });
+  console.log('two lanes: a fast-lane 429 never slows the live lane');
+  await T('lane budgets: defaults live k5/p10, fast k2/p5; fast p<=6 and k<=3; live never cut; combined per exchange <=18 (<20) for any config', async () => {
+    let R = FAST.laneRates({}); assert.deepStrictEqual([R.live.k, R.live.p, R.fast.k, R.fast.p], [5, 10, 2, 5]);
+    for (const C of [{ kalshiRps: 99, pmRps: 99, fastKalshiRps: 99, fastPmRps: 99 }, { kalshiRps: 19, pmRps: 19, fastKalshiRps: 3, fastPmRps: 6 }, { kalshiRps: 'x', pmRps: -1, fastPmRps: 'y' }, { kalshiRps: 5, pmRps: 10, fastPmRps: 6, fastKalshiRps: 3 }]) {
+      R = FAST.laneRates(C); assert.ok(R.fast.p <= 6 && R.fast.k <= 3, JSON.stringify(R)); assert.ok(R.live.k + R.fast.k <= 18 && R.live.p + R.fast.p <= 18, JSON.stringify(R)); assert.ok(R.live.k <= 17 && R.live.p <= 17); }
+    R = FAST.laneRates({ kalshiRps: 7, pmRps: 12 }); assert.deepStrictEqual([R.live.k, R.live.p], [7, 12]); });
+  await T('lane budgets: both lanes at their max, hammered concurrently, merged request times never reach 20 in any 1s window (either exchange)', async () => {
+    for (const C of [{ kalshiRps: 99, pmRps: 99, fastKalshiRps: 99, fastPmRps: 99 }, {}]) { const R = FAST.laneRates(C), c = fakeClock();
+      for (const w of ['k', 'p']) { const A = FAST.makeLimiter({ rate: R.live[w], now: c.now, sleep: c.sleep }), B = FAST.makeLimiter({ rate: R.fast[w], now: c.now, sleep: c.sleep });
+        await Promise.all([...Array.from({ length: 150 }, () => A.take()), ...Array.from({ length: 150 }, () => B.take())]); const peak = FAST.maxPerWindow([...A.log, ...B.log]); assert.ok(peak < 20, w + ' merged peak ' + peak); } } });
+  await T('fast-lane 429 pauses only the fast limiter: the live limiter slot is still immediate (fake clock)', async () => {
+    const c = fakeClock(), live = { k: FAST.makeLimiter({ rate: 5, now: c.now, sleep: c.sleep }), p: FAST.makeLimiter({ rate: 10, now: c.now, sleep: c.sleep }) }, fast = { k: FAST.makeLimiter({ rate: 2, now: c.now, sleep: c.sleep }), p: FAST.makeLimiter({ rate: 5, now: c.now, sleep: c.sleep }) };
+    const gf = FAST.makeGet({ bases: { k: '', p: '' }, limiters: fast, defaultTries: 1, fetchFn: async () => res(429, {}) }); const tries = [];
+    for (const w of ['k', 'p']) await assert.rejects(gf(w, '/x'), /429/);
+    assert.ok(fast.k.pausedMs() >= 2500 && fast.p.pausedMs() >= 2500); assert.strictEqual(live.k.pausedMs(), 0); assert.strictEqual(live.p.pausedMs(), 0);
+    const t = c.now(); for (const w of ['k', 'p']) { const slot = await live[w].take(); assert.ok(slot - t < 5, w + ' live slot delayed ' + (slot - t) + 'ms'); } });
+  await T('fast get uses tries=1: one request per call even on 429 (no retries)', async () => {
+    let n = 0; const c = fakeClock(), L = { k: FAST.makeLimiter({ rate: 2, now: c.now, sleep: c.sleep }), p: FAST.makeLimiter({ rate: 5, now: c.now, sleep: c.sleep }) };
+    await assert.rejects(FAST.makeGet({ bases: { k: '', p: '' }, limiters: L, defaultTries: 1, fetchFn: async () => { n++; return res(429, {}); } })('k', '/x'), /429/); assert.strictEqual(n, 1); });
+  await T('fast lane in its own 429 backoff: a batch 429 skips the fallbacks, and the next cycles sit out while paused (no calls queued behind the pause)', async () => {
+    const calls = []; const get = async (w, p) => { calls.push(p); throw new Error((w === 'k' ? 'Kalshi' : 'Polymarket') + ' 429 /x'); };
+    const r = await FAST.requote([pairRow()], { get, kQuote: BOT.kQuote, pmQuote: BOT.pmQuote, compare: BOT.compare }); assert.strictEqual(calls.length, 2); assert.strictEqual(r.stats.kFallbacks + r.stats.pFallbacks, 0);
+    calls.length = 0; const c = await FAST.fastCycle(baseDeps({ get, paused: w => 1500, fire: async () => { throw new Error('no'); } })); assert.strictEqual(c.paused, true); assert.strictEqual(calls.length, 0); });
   await T('tight list: top 50 by best.profit, futures and long-over games excluded', async () => {
     const rows = Array.from({ length: 80 }, (_, i) => ({ ...pairRow(), key: 'k' + i, best: { profit: i / 1000 } }));
     rows.push({ ...pairRow(), key: 'fut', kind: 'future', best: { profit: 1 } }, { ...pairRow(), key: 'old', start: new Date(Date.now() - 5 * 3600e3).toISOString(), best: { profit: 1 } });
@@ -216,6 +239,13 @@ const baseDeps = over => ({ cfg: { minLockCents: 2, fastMaxQuoteMs: 1500, fastPa
     const B = { slugCache: new Map(), slugEvents: new Map(), fallback: new Set() }; assert.strictEqual(FAST.loadSlugCache(f, B, now), 1);
     assert.deepStrictEqual(B.slugCache.get('EV1'), { slug: 's1', t: now }); assert.ok(!B.slugCache.has('EV2') && !B.slugCache.has('EV3')); assert.ok(B.fallback.has('s1') && !B.fallback.has('s3')); assert.ok(B.slugEvents.get('s1').has('EV1'));
     assert.strictEqual(FAST.loadSlugCache(path.join(TMP, 'nope.json'), B), 0); });
+  await T('real bot: fast cycle gets 429 on Kalshi and Polymarket -> only the fast limiters pause; liveTrade through the shared live get still places its Kalshi buy immediately', async () => {
+    resetData(); setCfg({ exec: { mode: 'live', dailyCapUsd: 20, maxPerSideUsd: 3 } }); EXEC.paperTrade = origPaper; LIVE.liveTrade = origLive; const W = advWorld(); const inner = globalThis.fetch; let firstPost = 0;
+    globalThis.fetch = async (u, o = {}) => { if (u.includes('/markets?tickers=') || u.includes('/v1/markets?slug=')) return res(429, {}); if (u.includes('/portfolio/events/orders') && !firstPost) firstPost = Date.now(); return inner(u, o); };
+    fresh(); BOT._setPairs([advOpp()]); const fr = await BOT.fastCycle(); assert.strictEqual(fr.quoted, 0);
+    assert.ok(BOT.LIMF.k.pausedMs() > 2000 && BOT.LIMF.p.pausedMs() > 2000, 'fast limiters paused'); assert.strictEqual(BOT.LIM.k.pausedMs(), 0); assert.strictEqual(BOT.LIM.p.pausedMs(), 0);
+    const t0 = Date.now(); const rec = await LIVE.liveTrade(BOT._get, advOpp(), { mode: 'live', dailyCapUsd: 20, maxPerSideUsd: 3, minLockCents: 2 }, EXEC, async () => {});
+    assert.ok(rec && rec.steps.length, 'trade ran'); assert.strictEqual(W.buys, 1); assert.ok(firstPost - t0 < 1000, 'first order POST ' + (firstPost - t0) + 'ms after start while the fast lane was paused for 2.5s'); });
   await T('G1 teamsMatch: Miami (OH) at Ohio must NOT match Miami Hurricanes vs Ohio State', async () => { assert.strictEqual(BOT.teamsMatch('Miami (OH) at Ohio Winner?', 'Miami Hurricanes vs. Ohio State Buckeyes'), false); });
   await T('G2 teamsMatch: Michigan at Michigan State must NOT match Michigan vs Ohio State', async () => { assert.strictEqual(BOT.teamsMatch('Michigan at Michigan State', 'Michigan Wolverines vs. Ohio State Buckeyes'), false); });
   await T('college strict matching: same game in either order, St./State, (W) and apostrophes normalise; look-alike schools never match', async () => {

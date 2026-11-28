@@ -21,8 +21,11 @@ if (process.send) process.on('disconnect', () => process.exit(0)); // die with t
 // ---------- polite fetch: one token-bucket limiter per exchange, shared by the slow scan and the fast lane ----------
 // Defaults 5 req/s Kalshi (a reviewer saw 38 Kalshi 429s at 10/s, 5 at 6/s) and 10 req/s Polymarket (config arb.kalshiRps / arb.pmRps), hard-capped at 19/s in arb-fast.js. A 429 pauses that exchange 2.5s, 3 tries.
 const LIM = { k: FAST.makeLimiter({ rate: 5 }), p: FAST.makeLimiter({ rate: 10 }) };
-const applyRates = C => { LIM.k.setRate(C.kalshiRps); LIM.p.setRate(C.pmRps); };
+// The fast lane has its own limiters and its own 429 backoff (arb.fastKalshiRps default 2, arb.fastPmRps default 5, max 6), tries=1: its 429s can never pause the live lane.
+const LIMF = { k: FAST.makeLimiter({ rate: 2 }), p: FAST.makeLimiter({ rate: 5 }) };
+const applyRates = C => { const R = FAST.laneRates(C); LIM.k.setRate(R.live.k); LIM.p.setRate(R.live.p); LIMF.k.setRate(R.fast.k); LIMF.p.setRate(R.fast.p); };
 const get = FAST.makeGet({ bases: { k: K, p: G }, limiters: LIM });
+const getFast = FAST.makeGet({ bases: { k: K, p: G }, limiters: LIMF, defaultTries: 1 });
 
 // ---------- league map: Kalshi game series -> Polymarket league slug (+ prop series by PM market type) ----------
 const NBA_PROPS = { basketball_player_points: 'KXNBAPTS', basketball_player_rebounds: 'KXNBAREB', basketball_player_assists: 'KXNBAAST', basketball_player_threes: 'KXNBA3PT',
@@ -396,7 +399,7 @@ function mergeFast(rows, r) { // fresh quotes into the Artie tab lists (opps / n
 }
 async function fastCycle() {
   const C = arbCfg();
-  const r = await FAST.fastCycle({ cfg: C, get, kQuote, pmQuote, compare, pairs: () => FAST_PAIRS, fallbackMax: C.fastFallbackMax, breaker, halted: () => LIVE.halted(), cooldown: COOL,
+  const r = await FAST.fastCycle({ cfg: C, get: getFast, kQuote, pmQuote, compare, pairs: () => FAST_PAIRS, fallbackMax: C.fastFallbackMax, paused: w => LIMF[w].pausedMs(), breaker, halted: () => LIVE.halted(), cooldown: COOL,
     fire: async (locks, opts) => { for (const o of locks) annualize(o, [o.start]); await alertLocks(locks, null, opts); } });
   if (r.list) save('games', mergeFast(r.rows, r));
   if (r.fired.length || r.rejected.length) console.log(`[arb fast] ${r.list} pairs in ${r.ms}ms: ${r.fired.length} fired${r.fired.length ? ' (lock->fire ' + r.fired.map(f => f.lockToFireMs + 'ms').join(', ') + ')' : ''}, ${r.rejected.length} rejected`);
@@ -422,5 +425,5 @@ async function main() {
   }
 }
 if (require.main === module) main();
-module.exports = { scanGame, teamsMatch, liveSafety, breaker, cycle, futuresCycle, parseSuffix, compare, pmQuote, kQuote, lk, autoTrade, alertLocks, fastCycle, LEAGUES, LIM,
+module.exports = { scanGame, teamsMatch, liveSafety, breaker, cycle, futuresCycle, parseSuffix, compare, pmQuote, kQuote, lk, autoTrade, alertLocks, fastCycle, LEAGUES, LIM, LIMF, _get: get, _getFast: getFast, _applyRates: applyRates,
   _setPairs: rows => { FAST_PAIRS = rows; }, _state: () => S };

@@ -22,19 +22,30 @@ function makeLimiter({ rate = 10, now = () => Date.now(), sleep = ms => new Prom
       log.push(slot); if (log.length > 1000) log.splice(0, log.length - 1000);
       return slot;
     },
+    pausedMs() { return Math.max(0, pausedUntil - now()); },
     backoff(ms) { pausedUntil = Math.max(pausedUntil, now() + ms); }, // a 429 pauses every caller on this exchange
     log,
   };
 }
 const maxPerWindow = (times, win = 1000) => { const t = [...times].sort((a, b) => a - b); let best = 0, j = 0; for (let i = 0; i < t.length; i++) { while (t[i] - t[j] >= win) j++; best = Math.max(best, i - j + 1); } return best; };
 
+// ---------- two lanes, two budgets ----------
+// The slow scan and liveTrade's ladder reads share the 'live' limiters. The fast lane has its OWN pair, so a fast-lane 429 pauses only the fast lane.
+// Combined request rate per exchange (live + fast) is held at or under COMBINED_CAP (< 20/s): the live lane is never reduced below its own setting
+// (max 17), the fast lane gets what is left. Fast lane defaults: Polymarket 5/s (max 6), Kalshi 2/s (max 3).
+const COMBINED_CAP = 18, FAST_P_MAX = 6, FAST_K_MAX = 3;
+function laneRates(C = {}) {
+  const live = { k: Math.min(COMBINED_CAP - 1, clampRate(C.kalshiRps ?? 5)), p: Math.min(COMBINED_CAP - 1, clampRate(C.pmRps ?? 10)) };
+  const f = (v, d, max, liveRate) => Math.max(0.5, Math.min(max, COMBINED_CAP - liveRate, clampRate(v ?? d)));
+  return { live, fast: { k: f(C.fastKalshiRps, 2, FAST_K_MAX, live.k), p: f(C.fastPmRps, 5, FAST_P_MAX, live.p) } };
+}
 // rate-limited public GET with the old 429 backoff (2.5s, 3 tries), now per exchange
-function makeGet({ fetchFn = (...a) => fetch(...a), bases, limiters, backoffMs = 2500, timeoutMs = 15000 }) {
-  return async function get(which, p, tries = 3) {
+function makeGet({ fetchFn = (...a) => fetch(...a), bases, limiters, backoffMs = 2500, timeoutMs = 15000, defaultTries = 3 }) {
+  return async function get(which, p, tries = defaultTries) {
     const lim = limiters[which]; await lim.take();
     const r = await fetchFn(bases[which] + p, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(timeoutMs) });
     if (r.status === 404) return null;
-    if (r.status === 429 && tries > 1) { lim.backoff(backoffMs); return get(which, p, tries - 1); }
+    if (r.status === 429) { lim.backoff(backoffMs); if (tries > 1) return get(which, p, tries - 1); } // the pause lands on THIS getter's limiters only
     if (!r.ok) throw new Error(`${which === 'k' ? 'Kalshi' : 'Polymarket'} ${r.status} ${p.split('?')[0]}`);
     return r.json();
   };
@@ -75,15 +86,15 @@ async function requote(list, { get, kQuote, pmQuote, compare, now = Date.now, kB
   const fbMax = Math.max(0, Number.isFinite(+fallbackMax) ? +fallbackMax : 5);
   const tickers = [...new Set(list.map(r => r.k.ticker))], slugs = [...new Set(list.map(r => r.pm.slug))];
   const kSide = Promise.all(chunks(tickers, kBatch).map(async c => {
-    stats.kReqs++; let r = null; try { r = await get('k', `/markets?tickers=${c.map(encodeURIComponent).join(',')}&limit=${c.length}`); } catch (e) { stats.errors.push(e.message); }
+    stats.kReqs++; let r = null, hit429 = false; try { r = await get('k', `/markets?tickers=${c.map(encodeURIComponent).join(',')}&limit=${c.length}`); } catch (e) { stats.errors.push(e.message); hit429 = /\b429\b/.test(e.message); }
     const at = now(); for (const m of r?.markets || []) kMk.set(m.ticker, { m, at });
-    await Promise.all(c.filter(t => !kMk.has(t) && stats.kFallbacks < fbMax && ++stats.kFallbacks).map(async t => { stats.kReqs++; try { const x = await get('k', '/markets/' + encodeURIComponent(t), 1); if (x?.market) kMk.set(t, { m: x.market, at: now() }); } catch (e) { stats.errors.push(e.message); } }));
+    await Promise.all(c.filter(t => !hit429 && !kMk.has(t) && stats.kFallbacks < fbMax && ++stats.kFallbacks).map(async t => { stats.kReqs++; try { const x = await get('k', '/markets/' + encodeURIComponent(t), 1); if (x?.market) kMk.set(t, { m: x.market, at: now() }); } catch (e) { stats.errors.push(e.message); } }));
   }));
   const pSide = Promise.all(chunks(slugs, pBatch).map(async c => {
-    stats.pReqs++; let r = null; try { r = await get('p', '/v1/markets?' + c.map(s => 'slug=' + encodeURIComponent(s)).join('&') + `&limit=${c.length}`); } catch (e) { stats.errors.push(e.message); }
+    stats.pReqs++; let r = null, hit429 = false; try { r = await get('p', '/v1/markets?' + c.map(s => 'slug=' + encodeURIComponent(s)).join('&') + `&limit=${c.length}`); } catch (e) { stats.errors.push(e.message); hit429 = /\b429\b/.test(e.message); }
     const at = now(), seen = new Map(); for (const m of r?.markets || []) if (c.includes(m.slug)) { seen.set(m.slug, m); if (m.bestBidQuote != null && m.bestAskQuote != null) pMk.set(m.slug, { m, at }); }
     // the listing leaves some bids null that /bbo has: those (and markets the batch did not return) go to /bbo. Ask null in the batch = skip, no call.
-    const need = c.filter(s => { if (pMk.has(s)) return false; const m = seen.get(s); if (m && m.bestAskQuote == null) { stats.noAskSkipped++; return false; } return true; });
+    const need = c.filter(s => { if (hit429 || pMk.has(s)) return false; const m = seen.get(s); if (m && m.bestAskQuote == null) { stats.noAskSkipped++; return false; } return true; });
     await Promise.all(need.filter(() => stats.pFallbacks < fbMax && ++stats.pFallbacks).map(async s => { stats.pReqs++; try { const x = await get('p', `/v1/markets/${encodeURIComponent(s)}/bbo`, 1); const d = x?.marketData;
       if (d) pMk.set(s, { m: { slug: s, bestBidQuote: d.bestBid, bestAskQuote: d.bestAsk, closed: !!d.state && d.state !== 'MARKET_STATE_OPEN' }, at: now() }); } catch (e) { stats.errors.push(e.message); } }));
   }));
@@ -109,6 +120,8 @@ const cooldownMs = C => Math.min(30, Math.max(20, Number.isFinite(+C.fastCooldow
 async function fastCycle(deps) {
   const { cfg: C = {}, now = Date.now } = deps, t0 = now();
   const list = tightList(deps.pairs(), C.fastPairs ?? 50, t0);
+  // the fast lane is in its own 429 backoff: sit this cycle out rather than queue behind the pause (live lane is unaffected either way)
+  if (deps.paused && list.length && (deps.paused('k') > 0 || deps.paused('p') > 0)) return { t: t0, ms: 0, list: list.length, quoted: 0, locks: 0, fired: [], rejected: [], cooling: 0, paused: true, rows: [], stats: null };
   if (!list.length) return { t: t0, ms: 0, list: 0, quoted: 0, locks: 0, fired: [], rejected: [], rows: [], stats: null };
   const { rows, stats } = await requote(list, deps);
   const minLock = (+C.minLockCents || 2) / 100, maxAge = Math.max(250, +C.fastMaxQuoteMs || 1500);
@@ -139,4 +152,4 @@ function fastMode(mode, opts, arbConfig) {
   return opts.paperOnly === false && arbConfig && arbConfig.fastPaperOnly === false ? 'live' : 'paper';
 }
 
-module.exports = { cooldownMs, HARD_CAP_RPS, clampRate, makeLimiter, maxPerWindow, makeGet, saveSlugCache, loadSlugCache, tightList, requote, fastCycle, fastMode };
+module.exports = { laneRates, COMBINED_CAP, cooldownMs, HARD_CAP_RPS, clampRate, makeLimiter, maxPerWindow, makeGet, saveSlugCache, loadSlugCache, tightList, requote, fastCycle, fastMode };
