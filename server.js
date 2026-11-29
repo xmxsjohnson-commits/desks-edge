@@ -21,6 +21,8 @@ const SUM = require('./summary');
 const AMOS_NTFY = require('./amos-notify');
 const NBA = require('./nba'); // NBA mode: ids prefixed 'nba-'
 const KAL = require('./kalshi'); // read-only Kalshi market data
+const COLLEGE = require('./college'); // college picks: SHADOW list, off by default (config collegePicks.enabled); never reaches autobet
+const COLLEGE_FILE = path.join(__dirname, 'data', 'college-shadow.json');
 const KBET = require('./kalshi-bet');
 const S2 = require('./score2');
 const TAX = require('./taxlog');
@@ -941,6 +943,8 @@ const server = http.createServer(async (req, res) => {
       const nfl = picks.filter(p => !isNba(p)), mine = sp === 'nba' ? picks.filter(isNba) : nfl;
       try { if (src === 'full log') S2.refit(nfl); } catch {} // the live v2 fit is NFL's; the NBA view is a test only
       return send(200, { sport: sp, fit: S2.fit(), offStats: S2.OFF_STATS, minPrice: S2.MIN_PRICE, source: src, count: mine.length, backtest: S2.backtest(mine) }); }
+    if (u.pathname === '/api/college-shadow') return send(200, COLLEGE.view(B.config(), COLLEGE_FILE)); // read-only: the shadow list + graded results
+    if (u.pathname === '/api/top' && u.searchParams.get('sport') === 'college') { const tp = COLLEGE.topPlays(B.config(), COLLEGE_FILE); if (tp) return send(200, { sport: 'college', version: 2, shadow: false, calibration: 'none (raw edge)', top: tp, updated: Date.now() }); } // only when collegePicks.enabled AND showInTop; otherwise falls through unchanged
     if (u.pathname === '/api/top') { const sp = u.searchParams.get('sport') === 'nba' ? 'nba' : 'nfl', vq = u.searchParams.get('v'),
         v2On = vq === '1' ? false : vq === '2' ? true : sp === 'nba'; // V2 top plays are ON for NBA by default; ?v=1 gives the old V1 list, ?v=2 previews V2 on NFL
       const s2 = xs => sp === 'nba' ? xs : xs.map(t => ({ ...t, ...S2.score(t) }));
@@ -1099,7 +1103,7 @@ const server = http.createServer(async (req, res) => {
     send(404, { error: 'not found' });
   } catch (e) { console.error(e); send(502, { error: e.message }); }
 });
-for (const f of ['server.js', 'model.js', 'picks.js', 'books.js', 'account.js', 'summary.js', 'amos-notify.js', 'nba.js', 'idle.js', 'kalshi.js', 'arb-bot.js', 'arb-futures.js', 'arb-exec.js', 'arb-live.js', 'watchdog.js', 'notify-style.js', 'owner.js', 'watch.js', 'kalshi-bet.js', 'score2.js', 'taxlog.js', 'rules.js', 'brackets.js', 'weekly.js']) if (fs.existsSync(path.join(__dirname, f))) fs.watch(path.join(__dirname, f), () => { console.log('\n  Code updated, restarting…'); process.exit(75); });
+for (const f of ['server.js', 'model.js', 'picks.js', 'books.js', 'account.js', 'summary.js', 'amos-notify.js', 'nba.js', 'idle.js', 'kalshi.js', 'arb-bot.js', 'arb-futures.js', 'arb-exec.js', 'arb-live.js', 'watchdog.js', 'notify-style.js', 'owner.js', 'watch.js', 'kalshi-bet.js', 'score2.js', 'taxlog.js', 'rules.js', 'brackets.js', 'weekly.js', 'college.js']) if (fs.existsSync(path.join(__dirname, f))) fs.watch(path.join(__dirname, f), () => { console.log('\n  Code updated, restarting…'); process.exit(75); });
 server.listen(PORT, () => {
   B.config();
   M.load().catch(e => console.warn('[model]', e.message));
@@ -1170,5 +1174,6 @@ async function syncGaryOrders() {
   } catch (e) { console.warn('[gary-sync]', e.message); GARY_SYNC = { ok: false, t: Date.now(), error: String(e.cause?.code || e.cause?.message || e.message), url }; }
 }
 setInterval(syncGaryOrders, 5 * 60 * 1000); setTimeout(syncGaryOrders, 5000);
+setInterval(() => COLLEGE.tick({ cfg: B.config(), file: COLLEGE_FILE, stateFile: path.join(__dirname, 'data', 'arb-state.json'), fetchMarket: t => KAL.kget('/markets/' + encodeURIComponent(t)) }).catch(e => console.warn('[college]', e.message)), 2 * 60e3); // no-op while collegePicks.enabled is off
 setInterval(() => KBET.settle().catch(e => console.warn('[kalshi settle]', e.message)), 10 * 60e3); setTimeout(() => KBET.settle().catch(() => {}), 30e3); // grade your Kalshi bets for the charts
 module.exports = { parseBox, buildSeries, attachProps, normMarket, elapsed };
