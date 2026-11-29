@@ -12,8 +12,9 @@ const HARD_CAP_RPS = 19; // both exchanges: never 20 req/s or more, whatever the
 const clampRate = r => Math.min(HARD_CAP_RPS, Math.max(0.5, Number.isFinite(+r) && +r > 0 ? +r : 10));
 function makeLimiter({ rate = 10, now = () => Date.now(), sleep = ms => new Promise(r => setTimeout(r, ms)) } = {}) {
   let gap = 1000 / clampRate(rate), next = 0, pausedUntil = 0;
-  const log = [];
+  const log = []; let n429 = 0;
   return {
+    get n429() { return n429; }, hit429() { n429++; }, // read-only counter of 429 responses seen on this limiter (status only; changes no pacing)
     get rate() { return 1000 / gap; },
     setRate(r) { gap = 1000 / clampRate(r); },
     async take() { // reserve the next slot synchronously, then wait for it: safe under any amount of concurrency
@@ -45,7 +46,7 @@ function makeGet({ fetchFn = (...a) => fetch(...a), bases, limiters, backoffMs =
     const lim = limiters[which]; await lim.take();
     const r = await fetchFn(bases[which] + p, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(timeoutMs) });
     if (r.status === 404) return null;
-    if (r.status === 429) { lim.backoff(backoffMs); if (tries > 1) return get(which, p, tries - 1); } // the pause lands on THIS getter's limiters only
+    if (r.status === 429) { if (lim.hit429) lim.hit429(); lim.backoff(backoffMs); if (tries > 1) return get(which, p, tries - 1); } // the pause lands on THIS getter's limiters only
     if (!r.ok) throw new Error(`${which === 'k' ? 'Kalshi' : 'Polymarket'} ${r.status} ${p.split('?')[0]}`);
     return r.json();
   };
