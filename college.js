@@ -11,7 +11,7 @@
 //         s2 = edge/15c as 0-100 (0 outside the band or with no edge), the same shape as score2.annotateV2.
 // CALIBRATION: none. The raw consensus is used as is (no a + b*x line; the NFL/NBA lines were fitted to a prop MODEL's bias, not to books).
 // One side per game (the higher score), pre-game only. Picks are recorded in their own file and graded from Polymarket's own resolution.
-const fs = require('fs'), path = require('path');
+const fs = require('fs'), path = require('path'), crypto = require('crypto');
 const S2 = require('./score2'), PK = require('./picks');
 
 const FEE = 0.07, TOP_MIN_EDGE = S2.TOP_MIN_EDGE, BAND = S2.TOP_BAND, EPS = 1e-9;
@@ -146,8 +146,16 @@ function summary(list) {
 // ---------- one pass ----------
 // deps: odds(sportKey) -> Odds API events array (one h2h call per sport, cached oddsRefreshMin, capped per day); pm(path) -> Polymarket JSON.
 // Does nothing at all (no call, no file) while the flag is off, or without an Odds API key.
-const ST = { odds: new Map(), day: '', calls: 0, lastError: null, lastRun: null, venue: new Map() };
+const ST = { odds: new Map(), day: '', calls: 0, lastError: null, lastRun: null, venue: new Map(), auth: null, authLogged: false };
+const AUTH_BACKOFF_MS = 6 * 3600e3; // on 401/403, stop calling the Odds API for this key for 6h (or until the key changes)
 const oddsDay = now => new Date(now).toLocaleDateString('en-CA', { timeZone: 'America/Chicago' });
+const keyFp = cfg => { const k = cfg && cfg.oddsApiKey; return k ? crypto.createHash('sha256').update(String(k)).digest('hex').slice(0, 16) : ''; }; // never stored or logged as the key
+const isAuthErr = e => /\b40[13]\b/.test(String(e && e.message || e));
+function authBlocked(cfg, now) {
+  if (!ST.auth) return false;
+  if (ST.auth.fp !== keyFp(cfg)) { ST.auth = null; ST.authLogged = false; return false; } // a new key clears the backoff
+  return now < ST.auth.until;
+}
 async function tick({ cfg, file, hasKey = true, odds, pm, now = Date.now() } = {}) {
   if (!flags(cfg).enabled) return { skipped: 'off' };
   if (!hasKey) return { skipped: 'no odds key' };
@@ -157,8 +165,19 @@ async function tick({ cfg, file, hasKey = true, odds, pm, now = Date.now() } = {
   for (const sp of Object.values(SPORTS)) {
     let h = ST.odds.get(sp.key);
     if (!h || now - h.t >= ttl) {
-      if (ST.calls >= cap) { ST.lastError = 'odds call cap reached for today'; if (!h) continue; }
-      else { try { ST.calls++; h = { t: now, v: await odds(sp.key) }; ST.odds.set(sp.key, h); ST.lastError = null; } catch (e) { ST.lastError = String(e.message || e).slice(0, 80); if (!h) continue; } }
+      if (authBlocked(cfg, now)) { ST.lastError = ST.auth.msg; if (!h) continue; }
+      else if (ST.calls >= cap) { ST.lastError = 'odds call cap reached for today'; if (!h) continue; }
+      else {
+        try { const v = await odds(sp.key); ST.calls++; h = { t: now, v }; ST.odds.set(sp.key, h); ST.lastError = null; }
+        catch (e) {
+          ST.lastError = String(e.message || e).slice(0, 80);
+          if (isAuthErr(e)) { // 401/403: do not count against the daily cap, and do not call again until backoff or a new key
+            ST.auth = { until: now + AUTH_BACKOFF_MS, fp: keyFp(cfg), msg: ST.lastError };
+            if (!ST.authLogged) { console.warn('[college] Odds API ' + (/403/.test(ST.lastError) ? '403' : '401') + ': stopping odds calls for 6h or until the key changes'); ST.authLogged = true; }
+          } else ST.calls++; // other errors still count, so a tight failure loop cannot blow past the cap
+          if (!h) continue;
+        }
+      }
     }
     for (const ev of h.v || []) {
       const start = Date.parse(ev.commence_time); if (!(start > now) || start > now + 36 * 3600e3) continue; // pre-game, next 36h
@@ -186,10 +205,11 @@ function makeDeps(key, fetchFn = (...a) => fetch(...a)) {
 function view(cfg, file) {
   const f = flags(cfg); if (!f.enabled) return { enabled: false, showInTop: false, picks: [], summary: summary([]) };
   const list = read(file);
-  return { enabled: true, showInTop: f.showInTop, fee: FEE, pWin: 'no-vig sportsbook consensus (The Odds API h2h)', calibration: 'none (raw edge)', status: { oddsCallsToday: ST.calls, lastError: ST.lastError, lastRun: ST.lastRun }, picks: list.slice().sort((a, b) => b.t - a.t), summary: summary(list) };
+  const authUntil = ST.auth && Date.now() < ST.auth.until ? ST.auth.until : null;
+  return { enabled: true, showInTop: f.showInTop, fee: FEE, pWin: 'no-vig sportsbook consensus (The Odds API h2h)', calibration: 'none (raw edge)', status: { oddsCallsToday: ST.calls, lastError: ST.lastError, lastRun: ST.lastRun, oddsAuthBackoffUntil: authUntil }, picks: list.slice().sort((a, b) => b.t - a.t), summary: summary(list) };
 }
 // the only path into Top Plays: both flags on AND sport=college. Otherwise null (callers keep their existing behavior).
 function topPlays(cfg, file) { const f = flags(cfg); if (!f.enabled || !f.showInTop) return null; return read(file).filter(p => p.v2pick && p.result == null && (!p.start || Date.parse(p.start) > Date.now())).sort((a, b) => b.edge - a.edge); }
-const _reset = () => { ST.odds.clear(); ST.venue.clear(); ST.day = ''; ST.calls = 0; ST.lastError = null; ST.lastRun = null; };
+const _reset = () => { ST.odds.clear(); ST.venue.clear(); ST.day = ''; ST.calls = 0; ST.lastError = null; ST.lastRun = null; ST.auth = null; ST.authLogged = false; };
 
-module.exports = { FEE, BOOKS, SPORTS, feeOf, consensus, check, matchMarket, findVenue, sidesFor, dedupe, record, gradeOne, grade, summary, tick, makeDeps, view, topPlays, flags, normName, _reset };
+module.exports = { FEE, BOOKS, SPORTS, AUTH_BACKOFF_MS, feeOf, consensus, check, matchMarket, findVenue, sidesFor, dedupe, record, gradeOne, grade, summary, tick, makeDeps, view, topPlays, flags, normName, _reset };

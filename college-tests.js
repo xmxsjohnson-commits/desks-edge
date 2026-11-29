@@ -119,8 +119,47 @@ const cons = ev => C.consensus(ev);
     reset(); let n = 0; const odds = async () => { n++; return []; };
     await C.tick({ cfg: { collegePicks: { enabled: true, maxOddsCallsPerDay: 2, oddsRefreshMin: 0.001 } }, file: FILE, odds, pm: mkPm([]), now: NOW }); await C.tick({ cfg: { collegePicks: { enabled: true, maxOddsCallsPerDay: 2, oddsRefreshMin: 0.001 } }, file: FILE, odds, pm: mkPm([]), now: NOW + 60e3 });
     assert.strictEqual(n, 2); assert.strictEqual(C.view(on, FILE).status.lastError, 'odds call cap reached for today');
-    C._reset(); const bad = async () => { throw new Error('Odds API 401'); }; await C.tick({ cfg: on, file: FILE, odds: bad, pm: mkPm([]), now: NOW }); assert.strictEqual(C.view(on, FILE).status.lastError, 'Odds API 401');
+    C._reset(); const bad = async () => { throw new Error('Odds API 401'); }; const w=console.warn; console.warn=()=>{}; try { await C.tick({ cfg: on, file: FILE, odds: bad, pm: mkPm([]), now: NOW }); assert.strictEqual(C.view(on, FILE).status.lastError, 'Odds API 401'); } finally { console.warn=w; }
     const d = C.makeDeps('SECRETKEY123', async (u) => ({ ok: false, status: 401, url: u, json: async () => ({}) })); return assert.rejects(d.odds('basketball_ncaab'), e => !/SECRETKEY123/.test(e.message) && /401/.test(e.message));
+  });
+  await T('401/403 backoff: a 401 stops further odds calls (no cap burn), logs once, and resumes after 6h or when the key changes; 403 is the same; a 500 is not a backoff', async () => {
+    reset(); let n = 0, warns = []; const bad = async () => { n++; throw new Error('Odds API 401'); };
+    const orig = console.warn; console.warn = (...a) => warns.push(a.map(String).join(' '));
+    try {
+      assert.strictEqual(C.AUTH_BACKOFF_MS, 6 * 3600e3);
+      const cfgA = { collegePicks: { enabled: true, oddsRefreshMin: 0.001 }, oddsApiKey: 'KEY-A' };
+      await C.tick({ cfg: cfgA, file: FILE, odds: bad, pm: mkPm([]), now: NOW });
+      assert.strictEqual(n, 1); // first sport 401s; the other sport is not called
+      assert.strictEqual(C.view(cfgA, FILE).status.oddsCallsToday, 0); // 401 does not count against the 60/day cap
+      assert.strictEqual(C.view(cfgA, FILE).status.lastError, 'Odds API 401');
+      assert.strictEqual(warns.length, 1); assert.ok(/\[college\] Odds API 401: stopping odds calls for 6h or until the key changes/.test(warns[0]));
+      assert.ok(!/KEY-A/.test(warns.join(' ')));
+      await C.tick({ cfg: cfgA, file: FILE, odds: bad, pm: mkPm([]), now: NOW + 60e3 });
+      await C.tick({ cfg: cfgA, file: FILE, odds: bad, pm: mkPm([]), now: NOW + 5 * 3600e3 });
+      assert.strictEqual(n, 1); assert.strictEqual(warns.length, 1); // still in backoff, no new log
+      // 6h later: one retry
+      await C.tick({ cfg: cfgA, file: FILE, odds: bad, pm: mkPm([]), now: NOW + C.AUTH_BACKOFF_MS });
+      assert.strictEqual(n, 2); assert.strictEqual(warns.length, 1); // still the same key, still log once
+      // a new key clears the backoff immediately
+      const cfgB = { collegePicks: { enabled: true, oddsRefreshMin: 0.001 }, oddsApiKey: 'KEY-B' };
+      await C.tick({ cfg: cfgB, file: FILE, odds: bad, pm: mkPm([]), now: NOW + C.AUTH_BACKOFF_MS + 1000 });
+      assert.strictEqual(n, 3); assert.strictEqual(warns.length, 2); assert.ok(/401/.test(warns[1]));
+      // 403 is the same: one call, no cap burn, one log, then silence until backoff
+      C._reset(); n = 0; warns = []; const forb = async () => { n++; throw new Error('Odds API 403'); };
+      const cfgC = { collegePicks: { enabled: true, oddsRefreshMin: 0.001 }, oddsApiKey: 'KEY-C' };
+      await C.tick({ cfg: cfgC, file: FILE, odds: forb, pm: mkPm([]), now: NOW });
+      await C.tick({ cfg: cfgC, file: FILE, odds: forb, pm: mkPm([]), now: NOW + 60e3 });
+      assert.strictEqual(n, 1); assert.strictEqual(C.view(cfgC, FILE).status.oddsCallsToday, 0);
+      assert.strictEqual(warns.length, 1); assert.ok(/Odds API 403: stopping odds calls/.test(warns[0]));
+      // a 500 is counted and retried (no backoff)
+      C._reset(); n = 0; warns = []; const boom = async () => { n++; throw new Error('Odds API 500'); };
+      const cfgD = { collegePicks: { enabled: true, oddsRefreshMin: 0.001 }, oddsApiKey: 'KEY-D' };
+      await C.tick({ cfg: cfgD, file: FILE, odds: boom, pm: mkPm([]), now: NOW });
+      await C.tick({ cfg: cfgD, file: FILE, odds: boom, pm: mkPm([]), now: NOW + 60e3 });
+      assert.strictEqual(n, 4); // two sports × two ticks, no backoff
+      assert.strictEqual(C.view(cfgD, FILE).status.oddsCallsToday, 4);
+      assert.strictEqual(warns.length, 0);
+    } finally { console.warn = orig; }
   });
   await T('pre-game only: a game already tipped off (or more than 36h away) is never recorded', async () => {
     reset(); const odds = oddsFor([{ ...strongEv, commence_time: '2026-11-29T11:00:00Z' }]); const pm = mkPm([pmEvent({ startTime: '2026-11-29T11:00:00Z' })]);
@@ -145,7 +184,11 @@ const cons = ev => C.consensus(ev);
     const top = C.topPlays(onTop, FILE); assert.strictEqual(top.length, 1); assert.ok(top[0].v2pick);
   });
   await T('never fed to autobet/buying: no production module requires college.js or reads college-shadow.json; /api/top only diverts when both flags are on', () => {
-    for (const f of fs.readdirSync(__dirname).filter(f => f.endsWith('.js') && !/^(college|college-tests|server)\.js$/.test(f))) {
+    const isStandalone = f => /(?:^|-)(coverage|measure|latency|backtest)\.js$/.test(f) || /^(college|college-tests|server)\.js$/.test(f);
+    const scanned = fs.readdirSync(__dirname).filter(f => f.endsWith('.js') && !isStandalone(f));
+    assert.ok(scanned.includes('autobet.js') && scanned.includes('picks.js') && scanned.includes('books.js') && scanned.includes('arb-bot.js'));
+    assert.ok(!scanned.includes('college-coverage.js') && !scanned.some(f => /-(?:measure|latency)\.js$/.test(f)));
+    for (const f of scanned) {
       const src = fs.readFileSync(path.join(__dirname, f), 'utf8'); assert.ok(!/require\(['"]\.\/college['"]\)|college-shadow/.test(src), f + ' must not touch the college shadow list'); }
     const srv = fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8');
     assert.ok(/const tp = COLLEGE\.topPlays\(B\.config\(\), COLLEGE_FILE\); if \(tp\) return send/.test(srv));
