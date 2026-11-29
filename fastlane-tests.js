@@ -311,25 +311,6 @@ const baseDeps = over => ({ cfg: { minLockCents: 2, fastMaxQuoteMs: 1500, fastPa
     ['A vs B vs C', 'A vs. B', false, '3 parts'], ['', '', false, 'empty'], ['UMass at Bowling Green Winner?', 'UMass vs. Bowling Green', true, 'Winner? suffix'], ['Alabama at Auburn Winner?', 'Alabama Crimson Tide vs. Auburn Tigers', false, 'nickname = drop (fail-safe)']])
     await T(`R6 strict college: "${k}" vs "${p}" -> ${want} (${why})`, async () => assert.strictEqual(M(k, p), want));
 
-  console.log('per-lane 429 counter (status only)');
-  await T('429 counter: counts every 429 per limiter (retries included); other statuses and a manual backoff do not count; pacing unchanged', async () => {
-    const c = fakeClock(), L = { k: FAST.makeLimiter({ rate: 5, now: c.now, sleep: c.sleep }), p: FAST.makeLimiter({ rate: 10, now: c.now, sleep: c.sleep }) }; let n = 0;
-    const get = FAST.makeGet({ bases: { k: 'K', p: 'P' }, limiters: L, fetchFn: async () => ++n <= 2 ? res(429, {}) : res(200, {}) });
-    await get('k', '/a'); assert.strictEqual(L.k.n429, 2); assert.strictEqual(L.p.n429, 0); L.k.backoff(2500); assert.strictEqual(L.k.n429, 2);
-    await get('p', '/b'); assert.strictEqual(L.p.n429, 0); assert.strictEqual(FAST.makeLimiter({ rate: 5 }).n429, 0);
-    const g500 = FAST.makeGet({ bases: { k: '', p: '' }, limiters: L, fetchFn: async () => res(500, {}) }); await assert.rejects(g500('p', '/x'), /500/); assert.strictEqual(L.p.n429, 0); });
-  await T('429 counter: fast-lane 429s land on the fast counters only, slow/live 429s on the live counters only, per exchange', async () => {
-    const b0 = BOT.lane429(); const hits = { live: { k: 0, p: 0 }, fast: { k: 0, p: 0 } };
-    globalThis.fetch = async () => res(429, {}); for (const l of [BOT.LIM, BOT.LIMF]) for (const w of ['k', 'p']) l[w].backoff = () => {}; // no real 2.5s pauses
-    for (const w of ['k', 'p']) { await assert.rejects(BOT._getFast(w, '/x'), /429/); hits.fast[w]++; }
-    await assert.rejects(BOT._get('k', '/x', 2), /429/); hits.live.k += 2; await assert.rejects(BOT._get('p', '/x', 1), /429/); hits.live.p += 1;
-    const b1 = BOT.lane429(); for (const lane of ['live', 'fast']) for (const w of ['k', 'p']) assert.strictEqual(b1[lane][w] - b0[lane][w], hits[lane][w], lane + ' ' + w);
-    assert.ok(b1.since > 0); globalThis.fetch = async u => { throw new Error('unmocked network call: ' + u); }; });
-  await T('429 counter: exposed read-only in the arb status file the API returns (/api/arb spreads it), and /api/arb still reads, never writes', async () => {
-    resetData(); BOT._save('games', { updated: Date.now(), opps: [] }); const st = JSON.parse(fs.readFileSync(path.join(TMP, 'data', 'arb-state.json'), 'utf8'));
-    for (const lane of ['live', 'fast']) for (const w of ['k', 'p']) assert.strictEqual(typeof st.lane429[lane][w], 'number');
-    const srv = fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8'), line = srv.split('\n').find(l => l.includes("u.pathname === '/api/arb')")); assert.ok(line.includes('...st')); assert.ok(!/writeFile/.test(line)); });
-
   globalThis.fetch = realFetch; fs.rmSync(TMP, { recursive: true, force: true });
   console.log(`\n${pass} passed, ${fail} failed` + (lat != null ? `  (mocked lock->fire: ${lat}ms)` : '') + (latZero ? `  (lock->first order POST via liveTrade: zero-latency median ${latZero.median}ms, realistic-latency median ${latReal?.median}ms)` : ''));
   process.exit(fail ? 1 : 0);

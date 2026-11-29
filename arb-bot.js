@@ -23,9 +23,6 @@ if (process.send) process.on('disconnect', () => process.exit(0)); // die with t
 const LIM = { k: FAST.makeLimiter({ rate: 5 }), p: FAST.makeLimiter({ rate: 10 }) };
 // The fast lane has its own limiters and its own 429 backoff (arb.fastKalshiRps default 2, arb.fastPmRps default 5, max 6), tries=1: its 429s can never pause the live lane.
 const LIMF = { k: FAST.makeLimiter({ rate: 2 }), p: FAST.makeLimiter({ rate: 5 }) };
-// 429 responses seen per lane and exchange since this process started (status only): live = slow scan + liveTrade ladder reads, fast = the fast lane
-const lane429 = () => ({ live: { k: LIM.k.n429, p: LIM.p.n429 }, fast: { k: LIMF.k.n429, p: LIMF.p.n429 }, since: STARTED });
-const STARTED = Date.now();
 const applyRates = C => { const R = FAST.laneRates(C); LIM.k.setRate(R.live.k); LIM.p.setRate(R.live.p); LIMF.k.setRate(R.fast.k); LIMF.p.setRate(R.fast.p); };
 const get = FAST.makeGet({ bases: { k: K, p: G }, limiters: LIM });
 const getFast = FAST.makeGet({ bases: { k: K, p: G }, limiters: LIMF, defaultTries: 1 });
@@ -244,7 +241,7 @@ async function notify(o) {
 const S = { games: {}, futures: {} };
 const execCfg = () => ({ mode: 'paper', maxPerSideUsd: 50, ...(arbCfg().exec || {}) }); // daily/open caps: Amos sets them on the board
 function save(part, s) { S[part] = s; let paper = null; try { paper = EXEC.paperSummary(); } catch {}
-  const all = { ...S.games, heartbeat: Date.now(), futures: S.futures, exits: S.exits || null, brackets: S.brackets || null, paper, exec: execCfg(), lane429: lane429(), skips: SKIPS.slice(0, 40).map(({ k, ...x }) => x) };
+  const all = { ...S.games, heartbeat: Date.now(), futures: S.futures, exits: S.exits || null, brackets: S.brackets || null, paper, exec: execCfg(), skips: SKIPS.slice(0, 40).map(({ k, ...x }) => x) };
   const tmp = STATE + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(all)); fs.renameSync(tmp, STATE); }
 
 function annualize(o, closes) { // a lock that settles in a year is worth far less than one that settles tonight
@@ -428,5 +425,5 @@ async function main() {
   }
 }
 if (require.main === module) main();
-module.exports = { scanGame, teamsMatch, liveSafety, breaker, cycle, futuresCycle, parseSuffix, compare, pmQuote, kQuote, lk, autoTrade, alertLocks, fastCycle, LEAGUES, LIM, LIMF, lane429, _save: save, _get: get, _getFast: getFast, _applyRates: applyRates,
+module.exports = { scanGame, teamsMatch, liveSafety, breaker, cycle, futuresCycle, parseSuffix, compare, pmQuote, kQuote, lk, autoTrade, alertLocks, fastCycle, LEAGUES, LIM, LIMF, _get: get, _getFast: getFast, _applyRates: applyRates,
   _setPairs: rows => { FAST_PAIRS = rows; }, _state: () => S };
