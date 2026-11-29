@@ -83,10 +83,16 @@ function teamsMatch(kTitle, pTitle, strict = true) {
 // 3. Breaker: any failed live trade (one-legged, unconfirmed, wrong pair) or $5+ realized loss in the last 24h stops new live trades until Amos clears it.
 const PM_SLUG_EVENTS = new Map(); // Polymarket slug -> Kalshi event tickers that mapped to it (6h). Two Kalshi games on one Polymarket market = refuse.
 function notePair(slug, kEvent) { if (!slug) return; const m = PM_SLUG_EVENTS.get(slug) || new Map(); m.set(kEvent, Date.now()); for (const [k, t] of m) if (Date.now() - t > 6 * 3600e3) m.delete(k); PM_SLUG_EVENTS.set(slug, m); }
+// A Kalshi leg unwound while the Polymarket result was unclear (POST error / 429 / timeout / no final state) is a failed trade, not a clean miss:
+// Polymarket may hold a naked leg. New rows carry pmUnclear; older rows are recognised by their step text.
+const unclearUnwind = x => x.status === 'unwound' && (x.pmUnclear === true || (x.steps || []).some(s => /Polymarket answer unclear|POST_ERROR|Polymarket order result unclear|Polymarket error:/.test(String(s))));
 function breaker() {
   let cleared = 0; try { cleared = +JSON.parse(fs.readFileSync(path.join(__dirname, 'data', 'arb-breaker.json'), 'utf8')).t || 0; } catch {}
-  const since = Math.max(Date.now() - 864e5, cleared), A = (() => { try { return JSON.parse(fs.readFileSync(path.join(__dirname, 'data', 'arb-live.json'), 'utf8')); } catch { return []; } })();
-  const bad = A.filter(x => (x.settledAt || x.t) > since && /UNHEDGED|UNVERIFIED|MISPAIRED|BROKEN/.test(x.status || ''));
+  let A; try { A = LIVE.readLiveStrict(); } catch (e) { // fail CLOSED: a ledger we cannot read is not "no failed trades"
+    if (!LIVE.halted()) LIVE.halt('Safety breaker: the trade ledger (data/arb-live.json) is unreadable or corrupt. Check it, then clear the halt to resume.', null);
+    return 'safety breaker: trade ledger unreadable'; }
+  const since = Math.max(Date.now() - 864e5, cleared);
+  const bad = A.filter(x => (x.settledAt || x.t) > since && (/UNHEDGED|UNVERIFIED|MISPAIRED|BROKEN/.test(x.status || '') || unclearUnwind(x)));
   const lost = A.filter(x => (x.settledAt || x.t) > since && (x.status !== 'locked' || x.realized != null)).reduce((t, x) => t + (x.realized != null ? Math.max(0, -x.realized) : Math.abs(+x.loss || 0)), 0);
   if (bad.length || lost >= 5) { const why = `${bad.length ? bad.length + ' failed live trade(s)' : '$' + lost.toFixed(2) + ' lost'} in the last 24h`;
     if (!LIVE.halted()) LIVE.halt(`Safety breaker: ${why}. Check the Artie tab, then clear the halt to resume.`, bad[0] || null);
@@ -300,8 +306,8 @@ function noteWouldFire(o) { WOULD_FIRE.unshift({ t: Date.now(), label: o.label, 
 let lastFailAlert = 0;
 async function notifyLive({ rec, halt, failed }) {
   if (!rec) return; const S = require('./notify-style'), $ = x => '$' + (+x || 0).toFixed(2);
-  if (halt) return S.send({ who: 'arb', verb: 'ARB HALTED', what: 'one leg needs you', priority: 5, tab: 'arb', tags: ['rotating_light'],
-    line1: `Check both exchanges, then clear the halt on the Arb tab.`, line2: rec.label, why: (rec.steps || []).join(' > ') });
+  if (halt) return S.send({ who: 'arb', verb: 'ARB HALTED', what: 'one leg needs you', priority: 5, tab: 'arb', tags: ['rotating_light'], // never auto-unwinds: Amos decides
+    line1: LIVE.haltDetail(rec) || `${rec.label}: check both exchanges.`, line2: `${rec.label}. Check both exchanges, then clear the halt on the Arb tab.`, why: (rec.steps || []).join(' > ') });
   if (failed) { if (Date.now() - lastFailAlert < 60 * 60e3) return; lastFailAlert = Date.now(); // at most one per hour
     return S.send({ who: 'arb', verb: 'ARB ORDER FAILED', what: 'nothing bought', priority: 3, tab: 'arb',
       line1: `Nothing was bought. The bot keeps trying.`, line2: rec.label, why: (rec.steps || []).join(' > ') }); }
@@ -384,6 +390,7 @@ async function bracketLoop() { // one-exchange locks on Kalshi bracket / multi-o
 async function exitLoop() { // open live locks: can both legs be sold now for at least the settlement profit?
   await sleep(45e3);
   for (;;) { try { const L0 = require('./arb-live'); const n = await L0.settleLocks(); if (n) console.log('[arb] settled', n, 'lock(s)'); } catch (e) { console.warn('[arb settle]', e.message); } // Artie lives here, so he marks his own locks settled
+    try { const n = await EXEC.settlePaper(get, execCfg()); if (n) console.log('[arb paper] settled', n, 'paper lock(s)'); } catch (e) { console.warn('[arb paper settle]', e.message); } // paper P&L is booked only here, after both markets resolve
     try { const X = { ...arbCfg(), ...execCfg() }; if (X.mode === 'live') { const L = require('./arb-live'); S.exits = { t: Date.now(), mode: X.earlyExit || 'alert', list: await L.earlyExitScan(X, get, require('./notify-style')) }; save('exits', S.exits); } } catch (e) { console.warn('[arb exit scan]', e.message); }
     await sleep(5 * 60e3); }
 }
@@ -425,5 +432,5 @@ async function main() {
   }
 }
 if (require.main === module) main();
-module.exports = { scanGame, teamsMatch, liveSafety, breaker, cycle, futuresCycle, parseSuffix, compare, pmQuote, kQuote, lk, autoTrade, alertLocks, fastCycle, LEAGUES, LIM, LIMF, _get: get, _getFast: getFast, _applyRates: applyRates,
+module.exports = { scanGame, teamsMatch, liveSafety, breaker, unclearUnwind, notifyLive, cycle, futuresCycle, parseSuffix, compare, pmQuote, kQuote, lk, autoTrade, alertLocks, fastCycle, LEAGUES, LIM, LIMF, _get: get, _getFast: getFast, _applyRates: applyRates,
   _setPairs: rows => { FAST_PAIRS = rows; }, _state: () => S };

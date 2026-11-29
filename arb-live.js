@@ -84,11 +84,32 @@ async function pmHeld(slug, side) { let e0; for (let i = 0; i < 3; i++) { try { 
 async function pmCash() { try { const b = await ACC._get('/v1/account/balances'); const x = (b.balances || [b])[0] || {}; return +(x.buyingPower?.value ?? x.availableBalance?.value ?? x.buyingPower ?? x.cash ?? NaN); } catch { return NaN; } }
 
 // ---------- ledger, caps, halt ----------
-function readLive() { try { return JSON.parse(fs.readFileSync(LIVE, 'utf8')); } catch { return []; } }
-function writeLive(L) { fs.mkdirSync(DATA, { recursive: true }); fs.writeFileSync(LIVE, JSON.stringify(L.slice(-5000))); }
-function halted() { try { return JSON.parse(fs.readFileSync(HALT, 'utf8')); } catch { return null; } }
-function halt(reason, rec) { fs.writeFileSync(HALT, JSON.stringify({ t: Date.now(), reason, rec })); }
-function clearHalt() { try { fs.unlinkSync(HALT); } catch { fs.writeFileSync(HALT, 'null'); } try { fs.writeFileSync(path.join(DATA, 'arb-breaker.json'), JSON.stringify({ t: Date.now() })); } catch {} } // clearing also resets the safety breaker (only trades after now count)
+// Fail closed: a missing ledger is empty, a CORRUPT one throws (readLiveStrict). Writers never clobber: atomic tmp+rename, and slow writers merge only the rows they changed.
+function readLiveStrict() { let t; try { t = fs.readFileSync(LIVE, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return []; throw e; }
+  const a = JSON.parse(t); if (!Array.isArray(a)) throw new Error('arb-live.json is not a list'); return a; }
+function readLive() { try { return readLiveStrict(); } catch { return []; } } // display only; anything that trades or writes uses readLiveStrict
+const atomicWrite = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: true }); const tmp = `${file}.${process.pid}.${Date.now()}.tmp`; fs.writeFileSync(tmp, text); fs.renameSync(tmp, file); };
+function writeLive(L) { atomicWrite(LIVE, JSON.stringify(L.slice(-5000))); }
+const rowId = x => x.t + '|' + x.key;
+function mergeWriteLive(changed) { // re-read right before writing; replace only these rows, keep everything else (e.g. a row liveTrade wrote meanwhile)
+  if (!changed.length) return; const cur = readLiveStrict(), m = new Map(changed.map(r => [rowId(r), r])), seen = new Set();
+  const out = cur.map(r => { const id = rowId(r); seen.add(id); return m.has(id) ? m.get(id) : r; }); for (const r of changed) if (!seen.has(rowId(r))) out.push(r); writeLive(out); }
+function halted() { // a missing file = not halted; 'null' (clearHalt fallback) = not halted; anything unreadable or half-written = HALTED
+  let t; try { t = fs.readFileSync(HALT, 'utf8'); } catch (e) { return e.code === 'ENOENT' ? null : { t: Date.now(), reason: 'Halt file unreadable: treated as HALTED (fail closed).', corrupt: true }; }
+  if (t.trim() === 'null') return null;
+  try { const j = JSON.parse(t); return j && typeof j === 'object' ? j : { t: Date.now(), reason: 'Halt file has an unexpected value: treated as HALTED.', corrupt: true }; }
+  catch { return { t: Date.now(), reason: 'Halt file is half-written or corrupt: treated as HALTED (fail closed).', corrupt: true }; } }
+// what Amos needs on the alert: ticker, contracts, $ at risk, game time. Artie never auto-unwinds a halted trade.
+function haltDetail(rec) {
+  if (!rec || !rec.kalshi?.ticker) return '';
+  const n = +rec.contracts || 0, px = +(rec.kalshi.fillAvg ?? rec.kalshi.px) || 0, risk = n * px + 0.07 * px * (1 - px) * n;
+  let game = 'game time unknown';
+  if (rec.start && Number.isFinite(Date.parse(rec.start))) game = 'game ' + new Date(rec.start).toLocaleString('en-US', { timeZone: 'America/Chicago', weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) + ' CT';
+  else { const m = String(rec.kalshi.ticker).match(/-(\d\d)([A-Z]{3})(\d\d)(\d{4})?/); if (m) game = `game ${m[2][0]}${m[2].slice(1).toLowerCase()} ${+m[3]}, 20${m[1]}${m[4] ? ` ${m[4].slice(0, 2)}:${m[4].slice(2)} ET` : ' (start time not listed)'}`; }
+  return `${rec.kalshi.ticker}: ${n} Kalshi ${rec.kalshi.side || ''} contracts, $${risk.toFixed(2)} at risk, ${game}. Nothing was sold back automatically.`;
+}
+function halt(reason, rec) { const d = haltDetail(rec); atomicWrite(HALT, JSON.stringify({ t: Date.now(), reason: d ? `${reason} (${d})` : reason, detail: d || null, rec })); }
+function clearHalt() { try { fs.unlinkSync(HALT); } catch { atomicWrite(HALT, 'null'); } try { fs.writeFileSync(path.join(DATA, 'arb-breaker.json'), JSON.stringify({ t: Date.now() })); } catch {} } // clearing also resets the safety breaker (only trades after now count)
 function liveSummary() {
   const L = readLive().filter(x => x.status === 'locked'), today = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Chicago' }), wk = Date.now() - 7 * 864e5;
   // Honest money: profit counts only once cash is back (settled or cashed out). Unsettled locks are "pending". Failed trades (one leg, wrong pair) count their losses.
@@ -120,6 +141,7 @@ async function liveTrade(get, o, X, EXEC, notify) {
   if (busy) return null; busy = true;
   try {
     if (halted()) return { skipped: 'halted' };
+    try { readLiveStrict(); } catch (e) { return { skipped: 'trade ledger unreadable: fail closed (' + String(e.message).slice(0, 60) + ')' }; }
     const L = EXEC.legsFor(o);
     const [kL, pL] = await Promise.all([EXEC.kalshiLadder(get, L.kalshi.ticker, L.kalshi.side), EXEC.pmLadder(get, L.pm.slug, L.pm.side)]);
     const kIsYes = o.best.yesOn === 'Kalshi';
@@ -148,8 +170,8 @@ async function liveTrade(get, o, X, EXEC, notify) {
     let kBefore, pBefore; try { kBefore = (await kalshiHeld(L.kalshi.ticker))[L.kalshi.side] || 0; pBefore = await pmHeld(L.pm.slug, L.pm.side); }
     catch (e) { return { skipped: 'could not read both accounts before trading: ' + e.message.slice(0, 80) }; }
     const rec = { t: Date.now(), day: today, mode: 'live', key: o.key, label: o.label, game: o.game, kind: o.kind, contracts: n, yesOn: o.best.yesOn, noOn: o.best.noOn,
-      kalshi: { ...L.kalshi, px: kPx }, pm: { side: L.pm.side, slug: L.pm.slug, px: pPx }, yCost: s.yCost, nCost: s.nCost, fees: s.fees, profit: s.profit, status: 'starting', steps: [], before: { k: kBefore, p: pBefore } };
-    const save = () => { const A = readLive(); const i = A.findIndex(x => x.t === rec.t && x.key === rec.key); if (i >= 0) A[i] = rec; else A.push(rec); writeLive(A); };
+      kalshi: { ...L.kalshi, px: kPx }, pm: { side: L.pm.side, slug: L.pm.slug, px: pPx }, yCost: s.yCost, nCost: s.nCost, fees: s.fees, profit: s.profit, status: 'starting', steps: [], before: { k: kBefore, p: pBefore }, start: o.start || null };
+    const save = () => { let A; try { A = readLiveStrict(); } catch { atomicWrite(path.join(DATA, `arb-live.rescue-${rec.t}.json`), JSON.stringify(rec)); return; } const i = A.findIndex(x => x.t === rec.t && x.key === rec.key); if (i >= 0) A[i] = rec; else A.push(rec); writeLive(A); };
     save();
 
     // LEG 1: Kalshi fill-or-kill
@@ -161,6 +183,7 @@ async function liveTrade(get, o, X, EXEC, notify) {
       if (d == null || d < 0) { rec.status = 'UNVERIFIED'; rec.steps.push('Kalshi order errored and the account could not be read'); save(); halt(`Kalshi order on ${rec.label} errored and Artie can't confirm whether it filled. Check Kalshi.`, rec); if (notify) await notify({ halt: true, rec }).catch(() => {}); return rec; }
       rec.steps.push(`Kalshi errored but the account shows ${d} filled: hedging those`); k1 = { fill_count: d, order_id: null }; }
     const kFilled = +k1.fill_count || 0; rec.steps.push(`Kalshi ${L.kalshi.side} ${kFilled}/${n} @${kPx}`); rec.kalshi.orderId = k1.order_id;
+    if (k1.avg != null) rec.kalshi.fillAvg = +(L.kalshi.side === 'yes' ? +k1.avg : 1 - +k1.avg).toFixed(4); // actual average fill (k1.avg is YES-book terms); px stays the limit
     if (kFilled < n) { if (kFilled === 0) { rec.status = 'missed'; save(); return rec; } } // FOK: 0 or n; partial treated below
     // LEG 2: Polymarket fill-or-kill, one retry 1¢ worse if still a lock
     let p2 = null, tries = [pPx];
@@ -169,7 +192,7 @@ async function liveTrade(get, o, X, EXEC, notify) {
     let pmPxUsed = pPx;
     for (const px of tries) { pmPxUsed = px;
       try { p2 = await pmFok({ slug: L.pm.slug, side: L.pm.side, price: px, qty: kFilled }); rec.steps.push(`Polymarket ${L.pm.side} ${p2.filled}/${kFilled} @${px} ${p2.state || ''}`); }
-      catch (e) { rec.steps.push(`Polymarket error: ${e.message}`); p2 = { filled: 0 }; }
+      catch (e) { rec.steps.push(`Polymarket error: ${e.message}`); p2 = { id: null, state: 'THROWN: ' + String(e.message).slice(0, 80), filled: 0, uncertain: true }; } // a thrown send is NOT a known 0 fill
       if (p2.filled >= kFilled) { rec.pm.px = px; break; }
       if (p2.uncertain) { rec.steps.push('Polymarket answer unclear: no retry, reading the account'); break; }
     }
@@ -180,6 +203,20 @@ async function liveTrade(get, o, X, EXEC, notify) {
     const readPm = async () => { try { pDelta = (await pmHeld(L.pm.slug, L.pm.side)) - pBefore; pErr = null; } catch (e) { pDelta = null; pErr = e; } };
     await sleep(1500); await readPm();
     if (pErr) rec.steps.push('Polymarket account read failed: ' + String(pErr.message).slice(0, 80));
+    if (!orderSure) { // POST error / 429 / timeout / no final state: the account is the only evidence, and one read ~1.5s after the send can lag a real fill
+      rec.pmUnclear = true;
+      if (!(pDelta > kFilled) && pDelta !== kFilled) {
+        rec.steps.push(`Polymarket order result unclear (${p2?.state || 'no state'}); account shows ${pDelta ?? '?'} of ${kFilled}: re-reading for ~${LAG_DELAYS.reduce((a, b) => a + b, 0) / 1000}s`);
+        let waited = 0;
+        for (const d of LAG_DELAYS) { await sleep(d); waited += d; await readPm(); if (pDelta != null && pDelta >= kFilled) break; }
+        if (pDelta === kFilled) rec.steps.push(`Polymarket account caught up after ${(1.5 + waited / 1000).toFixed(1)}s: ${pDelta} contracts`);
+        else if (!(pDelta > kFilled)) { // still short (or unreadable) after ~10s: HALT. Never unwind Kalshi on an unclear Polymarket result
+          rec.status = 'UNVERIFIED'; rec.contracts = kFilled; rec.pm.orderId = p2?.id || null;
+          rec.steps.push(`Polymarket result still unclear after ~${(1.5 + waited / 1000).toFixed(1)}s (account ${pDelta ?? 'unreadable'} of ${kFilled}): HALTED, Kalshi leg NOT unwound`); save();
+          halt(`Polymarket order on ${rec.label} had an unclear result (${p2?.state || 'no state'}) and the account shows ${pDelta ?? 'unreadable'} of ${kFilled}. Kalshi leg left alone. Check both accounts.`, rec); if (notify) await notify({ halt: true, rec }).catch(() => {}); return rec;
+        }
+      }
+    }
     if (orderSure && (pDelta == null || pDelta !== (p2.filled || 0)) && !(pDelta > kFilled)) {
       rec.steps.push(`Polymarket account shows ${pDelta ?? '?'} new contracts but the order says ${p2.filled || 0} (${p2.state || 'state ?'}): re-reading for ~${LAG_DELAYS.reduce((a, b) => a + b, 0) / 1000}s`);
       let waited = 0;
@@ -198,7 +235,7 @@ async function liveTrade(get, o, X, EXEC, notify) {
     if (pDelta !== (p2?.filled || 0)) { // only reachable when the order outcome itself was unclear: the account is the only evidence
       rec.steps.push(`Polymarket account shows ${pDelta} new contracts (order said ${p2?.filled || 0})`);
       p2 = { ...(p2 || {}), filled: pDelta };
-      if (pDelta === kFilled && rec.pm.px == null) rec.pm.px = pPx;
+      if (pDelta === kFilled && rec.pm.px == null) rec.pm.px = pmPxUsed; // the price of the order that was actually sent last
     }
     if (p2 && p2.filled >= kFilled) {
       rec.status = 'locked'; rec.pm.orderId = p2.id; rec.contracts = kFilled;
@@ -218,7 +255,7 @@ async function liveTrade(get, o, X, EXEC, notify) {
       const bids = await EXEC.kalshiLadder(get, L.kalshi.ticker, L.kalshi.side === 'yes' ? 'no' : 'yes'); // our side's bids = 1 − opposite ladder
       const bestBid = bids.length ? +(1 - bids[0].p).toFixed(2) : 0.01;
       const u = await kalshiOrder({ ticker: L.kalshi.ticker, side: L.kalshi.side, action: 'sell', count: toSell, price: Math.max(0.01, +(bestBid - 0.03).toFixed(2)), tif: 'immediate_or_cancel', reduceOnly: true });
-      sold = +u.fill_count || 0; rec.steps.push(`Unwound Kalshi ${sold}/${toSell} near ${bestBid}`);
+      sold = +u.fill_count || 0; rec.kalshi.unwindOrderId = u.order_id || null; rec.steps.push(`Unwound Kalshi ${sold}/${toSell} near ${bestBid}`);
       const sellAvg = u.avg != null ? (L.kalshi.side === 'yes' ? +u.avg : 1 - +u.avg) : Math.max(0.01, bestBid - 0.03); // u.avg is in YES-book terms
       rec.loss = +(-((kPx - sellAvg) * sold + 0.07 * kPx * (1 - kPx) * kFilled + 0.07 * sellAvg * (1 - sellAvg) * sold)).toFixed(2); // round trip cost (negative)
     } catch (e) { rec.steps.push(`Unwind error: ${e.message}`); }
@@ -306,10 +343,141 @@ function deriveLeft(r) {
   const lossK = r.loss != null ? -Math.abs(+r.loss) : -(0.07 * kPx * (1 - kPx) * kFilled);
   return { kHeld, pHeld: hedged, base: +(lossK - kPx * kHeld - (pPx || 0) * hedged - 0.07 * (pPx || 0) * (1 - (pPx || 0)) * hedged).toFixed(4) };
 }
+// ---------- reconcile to the exchanges' own records (data/taxlog.json, synced by taxlog.js): actual fill prices + fees + real payouts, never limit prices ----------
+const TAXLOG = path.join(DATA, 'taxlog.json');
+function readTaxlog() { try { const a = JSON.parse(fs.readFileSync(TAXLOG, 'utf8')); return Array.isArray(a) ? a : []; } catch { return []; } }
+const ENTRY_BEFORE = 120e3, ENTRY_AFTER = 15 * 60e3, EXIT_BEFORE = 5 * 60e3, EXIT_AFTER = 60e3;
+// contracts this row put on Polymarket (unwound / leftover rows only what is recorded as hedged)
+const pmQty = r => r.status === 'unwound' || r.status === 'UNHEDGED' ? (+r.left?.pHeld || 0) : (+r.contracts || 0);
+const inEntry = (t, r) => t >= +r.t - ENTRY_BEFORE && t <= +r.t + ENTRY_AFTER;
+const inExit = (t, r) => !!r.exited?.t && t >= +r.exited.t - EXIT_BEFORE && t <= +r.exited.t + EXIT_AFTER;
+const round2 = x => Math.round(x * 100) / 100;
+// take rows in priority order up to cap contracts (partial take of the last one, fee and P&L pro rata). The cap is what keeps someone else's fills out.
+function takeCapped(xs, cap) { let qty = 0, cost = 0, fees = 0, pnl = 0;
+  for (const f of xs) { const q = +f.qty || 0, room = cap - qty; if (q <= 0) continue; if (room <= 1e-9) break; const k = Math.min(1, room / q);
+    qty += q * k; cost += q * k * (+f.price || 0); fees += Math.abs(+f.fee || 0) * k; pnl += (+f.pnl || 0) * k; }
+  return { qty, cost, fees, pnl }; }
+// pure: one Kalshi ticker. Kalshi's fills feed logs a NO purchase as "fill (sell no)", so EVERY fill is read as a BUY of its side at its price.
+// Holding YES and NO together nets to $1 per pair (Kalshi pays it out), so the credit is $1 × min(YES, NO); settlement revenue is $1 × the NET position on the winning side.
+// Our fills: when the rows and the fill both carry order ids, the ids must match (a different id is someone else's order, even inside the window).
+// Fills with no order id (synced before taxlog.js stored it) match by a row's entry window [t − 2 min, t + 15 min] or exit window. Each side is capped at the rows' contracts.
+// Side = Kalshi's canonical outcome_side when the taxlog has it, else the logged side.
+// If our own side shows fewer contracts than the rows bought, the evidence is incomplete: never done (fail closed).
+function kalshiLeg(rows, recs) {
+  const ticker = recs[0].kalshi.ticker, side = recs[0].kalshi.side, opp = side === 'yes' ? 'no' : 'yes', cap = recs.reduce((t, r) => t + (+r.contracts || 0), 0);
+  const ids = new Set(recs.flatMap(r => [r.kalshi?.orderId, r.kalshi?.unwindOrderId, r.kalshi?.exitOrderId]).filter(Boolean));
+  const t0 = Math.min(...recs.map(r => +r.t));
+  const cand = rows.filter(x => x.exchange === 'Kalshi' && /^fill/.test(x.type || '') && x.market === ticker).map(x => ({ ...x, mine: !!(x.orderId && ids.has(x.orderId)), win: recs.some(r => inEntry(+x.t, r) || inExit(+x.t, r)) }))
+    .filter(x => (x.orderId && ids.size ? x.mine : x.win)).sort((a, b) => (b.mine - a.mine) || (a.t - b.t));
+  const fSide = x => String(x.outcomeSide || x.side || (/(yes|no)\)?\s*$/i.exec(x.type || '') || [])[1] || '').toLowerCase();
+  const a = takeCapped(cand.filter(x => fSide(x) === side), cap), b = takeCapped(cand.filter(x => fSide(x) === opp), cap);
+  const netting = Math.min(a.qty, b.qty), net = a.qty - b.qty;
+  const ks = rows.filter(x => x.exchange === 'Kalshi' && x.type === 'settlement' && x.market === ticker && +x.t >= t0 - ENTRY_BEFORE);
+  let revenue = 0; const res = ks.length ? String(ks[0].side || '').toLowerCase() : '';
+  if (ks.length && (res === 'yes' || res === 'no')) revenue = (net > 1e-9 && res === side ? net : 0) + (net < -1e-9 && res === opp ? -net : 0);
+  else if (ks.length) { for (const x of ks) revenue += (+x.amount || 0) * (+x.qty > 0 ? Math.min(1, Math.abs(net) / +x.qty) : 1); }
+  const complete = a.qty >= cap - 1e-6;
+  return { ticker, side, contracts: cap, fills: cand.length, bought: +a.qty.toFixed(6), boughtOpp: +b.qty.toFixed(6), held: +net.toFixed(6), cost: +(a.cost + b.cost).toFixed(4), fees: +(a.fees + b.fees).toFixed(4),
+    netting: +netting.toFixed(6), revenue: +revenue.toFixed(4), settled: ks.length > 0, result: res || null, complete, done: complete && (ks.length > 0 || Math.abs(net) < 1e-9),
+    pnl: +(netting + revenue - a.cost - b.cost - a.fees - b.fees).toFixed(4) };
+}
+// pure: one Polymarket slug for a whole group, counted ONCE. Artie-owned rows only.
+// Buys (no realized P&L) inside a row's entry window, capped at the contracts the rows hedged. Sales = rows with realized P&L (already net of cost and fees: no fee modeled on top).
+// Resolutions add their realized P&L. A trade row with realized P&L of exactly 0 is ambiguous (break-even sale or a buy?): never "done" on it.
+function pmLeg(rows, recs) {
+  const need = recs.reduce((t, r) => t + pmQty(r), 0), slug = (recs.find(r => pmQty(r) > 0 && r.pm?.slug) || {}).pm?.slug;
+  if (!(need > 0) || !slug) return null;
+  const t0 = Math.min(...recs.map(r => +r.t));
+  const pr = rows.filter(x => x.exchange === 'Polymarket' && x.market === slug && x.owner === 'Artie' && +x.t >= t0 - ENTRY_BEFORE).sort((a, b) => a.t - b.t);
+  const trades = pr.filter(x => x.type === 'trade'), resl = pr.filter(x => x.type === 'settlement');
+  const buys = trades.filter(x => x.pnl == null && recs.some(r => inEntry(+x.t, r))), sales = trades.filter(x => x.pnl != null && +x.pnl !== 0), ambiguous = trades.some(x => x.pnl != null && +x.pnl === 0 && +x.qty > 0);
+  const b = takeCapped(buys, need), s = takeCapped(sales, need), resPnl = resl.reduce((t, x) => t + (+x.pnl || 0), 0);
+  return { slug, contracts: need, bought: +b.qty.toFixed(6), soldQty: +s.qty.toFixed(6), sold: s.qty > 0, resolved: resl.length > 0, ambiguous, fees: +b.fees.toFixed(4), feesModeled: false,
+    done: resl.length > 0 || (!ambiguous && b.qty > 0 && s.qty >= b.qty - 1e-6), pnl: +(s.pnl + resPnl - b.fees).toFixed(4) };
+}
+// pure: recs = one row or a group (rows linked by a shared Kalshi ticker or Polymarket slug). Kalshi per ticker, Polymarket once for the slug.
+function reconcileLegs(rows, recs) {
+  rows = Array.isArray(rows) ? rows : []; recs = [].concat(recs || []).filter(r => r && r.kalshi?.ticker); if (!recs.length) return null;
+  const byT = new Map(); for (const r of recs) (byT.get(r.kalshi.ticker) || byT.set(r.kalshi.ticker, []).get(r.kalshi.ticker)).push(r);
+  const legs = [...byT.values()].map(rs => kalshiLeg(rows, rs)), pm = pmLeg(rows, recs), pmNeeded = recs.some(r => pmQty(r) > 0);
+  const kalshi = legs.length === 1 ? legs[0] : { tickers: legs.length, pnl: +legs.reduce((t, l) => t + l.pnl, 0).toFixed(4), fees: +legs.reduce((t, l) => t + l.fees, 0).toFixed(4),
+    held: +legs.reduce((t, l) => t + l.held, 0).toFixed(6), complete: legs.every(l => l.complete), settled: legs.every(l => l.settled), done: legs.every(l => l.done) };
+  const kDone = legs.every(l => l.done);
+  return { kalshi, byTicker: legs, pm, pmNeeded, done: kDone && (!pmNeeded || !!pm?.done), total: pmNeeded && !pm ? null : round2(legs.reduce((t, l) => t + round2(l.pnl), 0) + (pm ? round2(pm.pnl) : 0)) };
+}
+// pure: split a total across rows by contracts, in cents, remainder on the last row (the parts always add up to the total exactly)
+function allocate(total, recs) {
+  let w = recs.map(r => Math.max(0, +r.contracts || 0)); if (!w.some(Boolean)) w = recs.map(() => 1);
+  const W = w.reduce((a, b) => a + b, 0), cents = Math.round(total * 100); let used = 0;
+  return recs.map((r, i) => { const c = i === recs.length - 1 ? cents - used : Math.round(cents * w[i] / W); used += c; return c / 100; });
+}
+// pure: per-row realized for a reconciled group. Each ticker gets its own Kalshi P&L + its contract share of the (single) Polymarket P&L, then split by contracts.
+function splitGroup(rc, recs) {
+  const legs = rc.byTicker, pmShares = rc.pm ? allocate(round2(rc.pm.pnl), legs.map(l => ({ contracts: recs.filter(r => r.kalshi.ticker === l.ticker).reduce((t, r) => t + pmQty(r), 0) }))) : legs.map(() => 0);
+  const out = new Map();
+  legs.forEach((l, i) => { const rs = recs.filter(r => r.kalshi.ticker === l.ticker), tickerTotal = round2(round2(l.pnl) + pmShares[i]), parts = allocate(tickerTotal, rs);
+    rs.forEach((r, j) => out.set(r, { realized: parts[j], ticker: l.ticker, kalshiPnl: round2(l.pnl), kalshiFees: round2(l.fees), pmPnl: pmShares[i], tickerTotal })); });
+  return out;
+}
+// rows linked by a shared Kalshi ticker, or a shared Polymarket slug they actually hold, form one group (connected components)
+function groupRows(recs) {
+  const parent = new Map(), find = x => { while (parent.get(x) !== x) { parent.set(x, parent.get(parent.get(x))); x = parent.get(x); } return x; };
+  const add = x => { if (!parent.has(x)) parent.set(x, x); }, uni = (a, b) => { add(a); add(b); parent.set(find(a), find(b)); };
+  for (const r of recs) { const k = 'k:' + r.kalshi.ticker; add(k); if (pmQty(r) > 0 && r.pm?.slug) uni(k, 'p:' + r.pm.slug); }
+  const g = new Map(); for (const r of recs) { const root = find('k:' + r.kalshi.ticker); (g.get(root) || g.set(root, []).get(root)).push(r); }
+  return [...g.values()];
+}
+// MISPAIRED rows (two different games glued together, e.g. Princeton/UNCW on Kalshi vs Princeton/St. Thomas on Polymarket) are naked bets, not a lock.
+// Book them only from real records: Kalshi results + Kalshi fills/settlement + Artie's Polymarket trades/resolution in the taxlog. Never assumed.
+async function settleMispaired(A, { kResult, pmHeldNow, rows = readTaxlog(), now = Date.now() } = {}) {
+  const alerts = []; let changed = 0;
+  const cand = A.filter(r => r.status === 'MISPAIRED' && !r.settled && r.realized == null && r.kalshi?.ticker);
+  for (const recs of groupRows(cand)) {
+    const res = new Map(); for (const t of new Set(recs.map(r => r.kalshi.ticker))) res.set(t, await kResult(t));
+    if ([...res.values()].some(v => v !== 'yes' && v !== 'no')) continue;
+    const rc = reconcileLegs(rows, recs);
+    let pmOk = !rc?.pmNeeded || !!rc.pm?.resolved;
+    if (rc?.pmNeeded && !pmOk && rc.pm?.sold && !rc.pm.ambiguous) { try { pmOk = (await pmHeldNow(rc.pm.slug, recs.find(r => r.pm?.slug === rc.pm.slug).pm.side)) === 0; } catch { pmOk = false; } } // sold, not resolved: only if nothing is still held
+    if (!rc || !rc.byTicker.every(l => l.done && l.settled) || !pmOk || rc.total == null) {
+      for (const r of recs) { if (!r.kalshiResultAt) { r.kalshiResultAt = now; changed++; }
+        if (now - r.kalshiResultAt > 72 * 3600e3 && !r.reconcileAlerted) { r.reconcileAlerted = true; r.steps = [...(r.steps || []), 'MISPAIRED: Kalshi has a result but the taxlog has no complete record of both legs after 72h: book by hand']; alerts.push(r); changed++; } }
+      continue;
+    }
+    const parts = splitGroup(rc, recs);
+    for (const r of recs) { const p = parts.get(r); r.realized = p.realized; r.settled = true; r.settledAt = now; r.result = res.get(r.kalshi.ticker);
+      r.reconciled = { source: 'taxlog', groupRows: recs.length, groupTotal: rc.total, ticker: p.ticker, tickerTotal: p.tickerTotal, kalshiPnl: p.kalshiPnl, kalshiFees: p.kalshiFees, pmPnl: p.pmPnl, pmFees: rc.pm ? rc.pm.fees : 0, pmFeesModeled: false };
+      r.steps = [...(r.steps || []), `Settled MISPAIRED from real records: ${p.ticker} Kalshi ${r.result} ${p.kalshiPnl >= 0 ? '+' : '−'}$${Math.abs(p.kalshiPnl).toFixed(2)} (incl. $${p.kalshiFees.toFixed(2)} fees) + its share of Polymarket ${p.pmPnl >= 0 ? '+' : '−'}$${Math.abs(p.pmPnl).toFixed(2)}; group ${rc.total >= 0 ? '+' : '−'}$${Math.abs(rc.total).toFixed(2)}: this row ${p.realized >= 0 ? '+' : '−'}$${Math.abs(p.realized).toFixed(2)}`]; changed++; }
+    alerts.push(recs[0]); // a booked mispair is still a failed trade: the halt makes Amos look, and the breaker counts the loss (settledAt = now)
+  }
+  return { changed, alerts };
+}
+// Settled locks, early exits, unwinds and BROKEN rows: replace limit-price P&L with the real one once the taxlog has every leg.
+// Per group (shared ticker / slug), split by contracts. Flagged rows (reconcilePending) get 7 days from settlement; older rows are backfilled if traded in the last 7 days.
+const POSITION = /^(locked|unwound|UNHEDGED|UNVERIFIED|MISPAIRED|BROKEN)$/;
+function reconcileSettled(A, rows = readTaxlog(), now = Date.now()) {
+  let changed = 0;
+  for (const r of A) if (r.reconcilePending && r.realized == null && now - (r.settledAt || r.t) > 7 * 864e5) { delete r.reconcilePending; r.reconciled = { source: 'none', why: 'no complete taxlog record within 7 days: limit-price P&L kept' }; changed++; }
+  const eligible = r => r.realized == null && r.kalshi?.ticker && r.reconciled?.source !== 'taxlog' && (r.reconcilePending
+    || (!r.reconciled && now - r.t <= 7 * 864e5 && ((r.status === 'locked' && r.settled) || r.status === 'unwound' || (r.status === 'BROKEN' && r.settled) || (r.status === 'UNHEDGED' && r.settled)))); // settled UNHEDGED with no realized = booked by hand at limit prices (e.g. a one-leg loss)
+  const pool = A.filter(r => r.kalshi?.ticker && POSITION.test(r.status || '') && (eligible(r) || now - r.t <= 8 * 864e5));
+  for (const recs of groupRows(pool)) {
+    if (!recs.every(eligible)) continue; // an open / unverified / already-booked row shares these markets: leave the whole group alone
+    const rc = reconcileLegs(rows, recs); if (!rc?.done || rc.total == null) continue;
+    const parts = splitGroup(rc, recs);
+    for (const r of recs) { const p = parts.get(r), was = r.status === 'locked' ? +(r.profit || 0) : -Math.abs(+r.loss || 0);
+      r.realized = p.realized; delete r.reconcilePending; r.reconciledAt = now;
+      r.reconciled = { source: 'taxlog', groupRows: recs.length, groupTotal: rc.total, ticker: p.ticker, kalshiPnl: p.kalshiPnl, kalshiFees: p.kalshiFees, pmPnl: p.pmPnl, pmFees: rc.pm ? rc.pm.fees : 0, pmFeesModeled: false, bookedAtLimits: was };
+      r.steps = [...(r.steps || []), `Reconciled to actual fills + fees: ${p.realized >= 0 ? '+' : '−'}$${Math.abs(p.realized).toFixed(2)} (limit prices said ${was >= 0 ? '+' : '−'}$${Math.abs(was).toFixed(2)}; group of ${recs.length} ${rc.total >= 0 ? '+' : '−'}$${Math.abs(rc.total).toFixed(2)})`]; changed++; }
+  }
+  return changed;
+}
 async function settleLocks() {
-  const A = readLive(); let changed = 0, resRows = null, alerts = [];
+  let A; try { A = readLiveStrict(); } catch (e) { console.warn('[arb settle] ledger unreadable, nothing written:', e.message); return 0; }
+  const before = new Map(A.map(r => [rowId(r), JSON.stringify(r)])); let changed = 0, resRows = null, alerts = [];
   const pmResolution = async (slug, since) => { if (!resRows) { resRows = []; try { const snap = await ACC.snapshot(false); resRows = snap.trades || []; } catch {} } return pmSum(resRows, slug, since); };
   const WAIT72 = r => { if (!r.kalshiResultAt) { r.kalshiResultAt = Date.now(); changed++; } if (Date.now() - r.kalshiResultAt > 72 * 3600e3 && r.status !== 'UNVERIFIED') { r.status = 'UNVERIFIED'; r.steps = [...(r.steps || []), 'Kalshi has a result but no usable Polymarket payout seen after 72h']; alerts.push(r); changed++; } };
+  const kResult = async ticker => { try { const j = await fetch(K + '/markets/' + ticker, { signal: AbortSignal.timeout(10000) }).then(x => x.json()); return String(j.market?.result || ''); } catch { return ''; } };
+  { const m = await settleMispaired(A, { kResult, pmHeldNow: pmHeld }); changed += m.changed; alerts.push(...m.alerts); }
   for (const r of A) {
     if (!r.kalshi?.ticker || r.settled) continue;
     const left = r.status === 'locked' ? null : deriveLeft(r);
@@ -328,12 +496,13 @@ async function settleLocks() {
       }
       const j2 = judgeLock(r, res, pm);
       if (j2.v === 'wait') { WAIT72(r); continue; }
-      if (j2.v === 'broken') { r.status = 'BROKEN'; r.lockedProfit = r.profit; r.profit = null; r.loss = +(r.yCost + r.nCost + r.fees).toFixed(2); r.settled = true; r.settledAt = Date.now(); r.result = res;
+      if (j2.v === 'broken') { r.status = 'BROKEN'; r.lockedProfit = r.profit; r.profit = null; r.loss = +(r.yCost + r.nCost + r.fees).toFixed(2); r.settled = true; r.settledAt = Date.now(); r.result = res; r.reconcilePending = true;
         r.steps = [...(r.steps || []), `BROKEN: ${j2.why}`]; alerts.push(r); changed++; continue; }
       if (j2.v === 'unverified') { r.status = 'UNVERIFIED'; r.steps = [...(r.steps || []), `UNVERIFIED: ${j2.why}`]; alerts.push(r); changed++; continue; }
-      r.settled = true; r.settledAt = Date.now(); r.result = res; r.verifiedPaid = { kalshiWon: j2.kWon, pmWon: j2.pmWon, pmPnl: +pm.toFixed(2) }; changed++;
+      r.settled = true; r.settledAt = Date.now(); r.result = res; r.verifiedPaid = { kalshiWon: j2.kWon, pmWon: j2.pmWon, pmPnl: +pm.toFixed(2) }; r.reconcilePending = true; changed++;
     } catch {} await sleep(400); }
-  if (changed) writeLive(A);
+  changed += reconcileSettled(A);
+  if (changed) mergeWriteLive(A.filter(r => before.get(rowId(r)) !== JSON.stringify(r)));
   if (alerts.length) halt(`${alerts.length} trade(s) didn't settle like a lock (${alerts.map(x => x.label).join(', ')}). Check the Artie tab.`, alerts[0]);
   return changed;
 }
@@ -383,23 +552,23 @@ async function pmSellFok({ slug, side, price, qty }) { // side 'long' | 'short';
 }
 async function earlyExit(key, { get = pubGet, by = 'bot' } = {}) {
   if (halted()) throw new Error('Arb bot is halted. Clear the halt first.');
-  const A = readLive(), r = A.find(x => (x.key === key || String(x.t) === String(key)) && x.status === 'locked' && !x.settled && x.mode === 'live');
+  const A = readLiveStrict(), r = A.find(x => (x.key === key || String(x.t) === String(key)) && x.status === 'locked' && !x.settled && x.mode === 'live');
   if (!r) throw new Error('No open live lock with that id.');
   const q = await exitQuote(r, get); if (!q?.depth) throw new Error('Not enough buyers on both books to sell every contract.');
   if (!q.worthIt) throw new Error(`Selling now pays $${q.gain.toFixed(2)}; holding pays $${q.hold.toFixed(2)}. Not worth it yet.`);
   const steps = [];
   const k = await kalshiOrder({ ticker: r.kalshi.ticker, side: r.kalshi.side, action: 'sell', count: q.n, price: q.kPx, tif: 'fill_or_kill' });
-  steps.push(`Kalshi sell ${r.kalshi.side} ${k.fill_count}/${q.n} @${q.kPx}`);
+  steps.push(`Kalshi sell ${r.kalshi.side} ${k.fill_count}/${q.n} @${q.kPx}`); r.kalshi.exitOrderId = k.order_id || null;
   if (!(k.fill_count >= q.n - 1e-9)) { return { ok: false, reason: 'Kalshi buyers moved; nothing sold. The lock is unchanged.', steps }; }
   // Polymarket leg: try the quoted price, then step down while the whole exit still beats what we paid
   let pmFill = 0, px = q.pPx; const floor = Math.max(0.01, q.pPx - 0.03);
   while (px >= floor - 1e-9) { const f = await pmSellFok({ slug: r.pm.slug, side: r.pm.side, price: px, qty: q.n }); steps.push(`Polymarket sell ${r.pm.side} ${f.filled}/${q.n} @${px.toFixed(2)} ${f.state || ''}`); if (f.filled >= q.n - 1e-9) { pmFill = f.filled; break; } px = +(px - 0.01).toFixed(2); }
   if (pmFill < q.n - 1e-9) { r.status = 'UNHEDGED'; r.steps = [...(r.steps || []), ...steps, 'EARLY EXIT: Polymarket leg still held, Kalshi leg sold'];
-    r.left = { kHeld: 0, pHeld: q.n, base: +(q.n * q.kPx - q.n * 0.07 * q.kPx * (1 - q.kPx) - ((+r.yCost || 0) + (+r.nCost || 0) + (+r.fees || 0))).toFixed(4) }; writeLive(A);
+    r.left = { kHeld: 0, pHeld: q.n, base: +(q.n * q.kPx - q.n * 0.07 * q.kPx * (1 - q.kPx) - ((+r.yCost || 0) + (+r.nCost || 0) + (+r.fees || 0))).toFixed(4) }; mergeWriteLive([r]);
     halt(`Early exit sold the Kalshi leg of ${r.label} but the Polymarket leg did not sell. You hold it alone. Sell or hold it on Polymarket.`); throw new Error('Polymarket leg did not sell. Bot halted; see the Arb tab.'); }
   const pmNet = q.n * px - q.n * (r.kind === 'future' ? 0.11 : 0.07) * px * (1 - px), kNet = q.n * q.kPx - q.n * 0.07 * q.kPx * (1 - q.kPx), gain = kNet + pmNet - q.cost;
   r.settled = true; r.settledAt = Date.now(); r.exited = { t: Date.now(), by, kPx: q.kPx, pPx: px, proceeds: +(kNet + pmNet).toFixed(2), gain: +gain.toFixed(2), heldProfit: r.profit };
-  r.profit = +gain.toFixed(2); r.steps = [...(r.steps || []), ...steps]; writeLive(A);
+  r.profit = +gain.toFixed(2); r.steps = [...(r.steps || []), ...steps]; mergeWriteLive([r]);
   return { ok: true, gain: +gain.toFixed(2), was: r.exited.heldProfit, steps };
 }
 // called by the arb bot every few minutes: alert (or, in auto mode, exit) when an open lock can be cashed out early
@@ -418,4 +587,4 @@ async function earlyExitScan(X, get, notifyStyle) {
   return out;
 }
 
-module.exports = { judgeLock, bookLeftover, deriveLeft, LAG_DELAYS, verifyLock, kalshiHeld, exitQuote, earlyExit, earlyExitScan, kReq, kalshiOrder, marketShard, settleLocks, todayNumbers, halt, kalshiShardTransfer, kalshiShardCash, kalshiBalanceDetail, liveTrade, liveSummary, clearHalt, halted, kalshiBalance, kalshiKey, kalshiTestOrder };
+module.exports = { judgeLock, bookLeftover, deriveLeft, reconcileLegs, allocate, groupRows, splitGroup, settleMispaired, reconcileSettled, readTaxlog, readLiveStrict, mergeWriteLive, haltDetail, LAG_DELAYS, verifyLock, kalshiHeld, exitQuote, earlyExit, earlyExitScan, kReq, kalshiOrder, marketShard, settleLocks, todayNumbers, halt, kalshiShardTransfer, kalshiShardCash, kalshiBalanceDetail, liveTrade, liveSummary, clearHalt, halted, kalshiBalance, kalshiKey, kalshiTestOrder };

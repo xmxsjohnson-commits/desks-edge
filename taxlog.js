@@ -25,10 +25,10 @@ async function sync({ pmTrades = [], owner = () => null } = {}) {
   try {
     const LIVE = require('./arb-live'); LIVE.kalshiKey();
     for (const f of await kalshiAll(LIVE.kReq, '/portfolio/fills', 'fills')) {
-      const side = f.side || '', px = n(side === 'no' ? (f.no_price_dollars ?? f.no_price_fixed) : (f.yes_price_dollars ?? f.yes_price_fixed)) ?? (n(f.price) != null ? n(f.price) / (n(f.price) > 1 ? 100 : 1) : null);
+      const side = f.outcome_side || f.side || '', px = n(side === 'no' ? (f.no_price_dollars ?? f.no_price_fixed) : (f.yes_price_dollars ?? f.yes_price_fixed)) ?? (n(f.price) != null ? n(f.price) / (n(f.price) > 1 ? 100 : 1) : null);
       const qty = n(f.count_fp ?? f.count), fee = n(f.fee_cost ?? f.fees_dollars ?? f.fee);
       add({ id: `k|fill|${f.fill_id || f.trade_id || f.order_id + '|' + f.created_time}`, t: Date.parse(f.created_time || f.ts) || Date.now(), exchange: 'Kalshi', type: 'fill (' + [f.action, side].filter(Boolean).join(' ') + ')',
-        market: f.ticker || f.market_ticker, side, qty, price: px, fee, amount: qty != null && px != null ? +(qty * px).toFixed(4) : null, pnl: null, owner: '' });
+        market: f.ticker || f.market_ticker, side, qty, price: px, fee, amount: qty != null && px != null ? +(qty * px).toFixed(4) : null, pnl: null, owner: '', orderId: f.order_id || null, action: f.action || null, rawSide: f.side || null, outcomeSide: f.outcome_side || null }); // Kalshi's canonical outcome_side is the side (and picks the price); raw action/side kept too: the feed logs a NO purchase as 'sell no' (arb-live.js reads every fill as a buy of side@price); orderId lets arb-live.js match Artie's own fills
     }
     for (const s of await kalshiAll(LIVE.kReq, '/portfolio/settlements', 'settlements')) {
       const rev = n(s.revenue_dollars) ?? (n(s.revenue) != null ? n(s.revenue) / 100 : null), cost = n(s.yes_total_cost_dollars ?? 0) + n(s.no_total_cost_dollars ?? 0);
