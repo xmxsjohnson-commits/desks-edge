@@ -92,7 +92,7 @@ async function v2Suite() {
     const plays = Array.from({ length: 40 }, (_, i) => play(0.4, xFor('nba', 0.4, 0.2 + i / 1000), { score: 70, player: 'P' + i })), copy = JSON.stringify(plays);
     const r = S2.selectTopV2(plays, 'nba', 30); assert.strictEqual(r.top.length, 30); assert.strictEqual(JSON.stringify(plays), copy); assert.strictEqual(r.top[0].player, 'P39'); });
   await T('existing V2 score() and fit unchanged (NFL shadow score keeps its own default fit)', () => { assert.strictEqual(S2.fit().a, -0.11); assert.strictEqual(S2.score(play(0.4, 0.55)).s2, Math.round((0.55 - 0.11 - 0.4 - 0.0168) / 0.15 * 100)); });
-  await T('autobet.js and config are untouched by this branch (floor stays 80)', () => { const a = require('fs').readFileSync(require('path').join(__dirname, 'autobet.js'), 'utf8'); assert.ok(!/selectTopV2|calEdge/.test(a)); });
+  await T('autobet.js and config are untouched by this branch (floor stays 80)', () => { const ap = require('path').join(__dirname, 'autobet.js'); if (!require('fs').existsSync(ap)) return; /* autobet.js is Gary-box only, not on the Mac */ const a = require('fs').readFileSync(ap, 'utf8'); assert.ok(!/selectTopV2|calEdge/.test(a)); });
 }
 
 (async () => {

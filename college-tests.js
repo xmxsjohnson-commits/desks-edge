@@ -186,7 +186,7 @@ const cons = ev => C.consensus(ev);
   await T('never fed to autobet/buying: no production module requires college.js or reads college-shadow.json; /api/top only diverts when both flags are on', () => {
     const isStandalone = f => /(?:^|-)(coverage|measure|latency|backtest)\.js$/.test(f) || /^(college|college-tests|server)\.js$/.test(f);
     const scanned = fs.readdirSync(__dirname).filter(f => f.endsWith('.js') && !isStandalone(f));
-    assert.ok(scanned.includes('autobet.js') && scanned.includes('picks.js') && scanned.includes('books.js') && scanned.includes('arb-bot.js'));
+    assert.ok((scanned.includes('autobet.js') || !fs.existsSync(path.join(__dirname, 'autobet.js'))) && scanned.includes('picks.js') && scanned.includes('books.js') && scanned.includes('arb-bot.js'));
     assert.ok(!scanned.includes('college-coverage.js') && !scanned.some(f => /-(?:measure|latency)\.js$/.test(f)));
     for (const f of scanned) {
       const src = fs.readFileSync(path.join(__dirname, f), 'utf8'); assert.ok(!/require\(['"]\.\/college['"]\)|college-shadow/.test(src), f + ' must not touch the college shadow list'); }
