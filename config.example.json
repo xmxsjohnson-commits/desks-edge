@@ -18,6 +18,5 @@
   "maxPrice": 0.8,
   "noBuysEnabled": false,
   "requireBookAgree": true,
-  "viewerMode": true,
-  "collegePicks": { "enabled": false, "showInTop": false }
+  "viewerMode": true
 }
