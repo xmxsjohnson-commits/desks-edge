@@ -13,6 +13,7 @@ const LIVE = path.join(DATA, 'arb-live.json'), HALT = path.join(DATA, 'arb-halt.
 const K = 'https://api.elections.kalshi.com/trade-api/v2';
 const cfg = () => { try { return JSON.parse(fs.readFileSync(path.join(DIR, 'config.json'), 'utf8')); } catch { return {}; } };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+const LAG_DELAYS = [500, 1000, 1500, 2000, 2500, 2500]; // fill-lag re-read backoff: ~10s in total
 
 // ---------- Kalshi signed requests (RSA-PSS SHA-256 or Ed25519; key file kalshi.pem next to server.js) ----------
 let keyCache = null;
@@ -165,16 +166,37 @@ async function liveTrade(get, o, X, EXEC, notify) {
     let p2 = null, tries = [pPx];
     const retryPx = +(pPx + 0.01).toFixed(2), retryProfit = 1 - kPx - retryPx - kFee(kPx) - pFee(retryPx);
     if (retryPx <= 0.99 && retryProfit > 0.002) tries.push(retryPx);
-    for (const px of tries) {
+    let pmPxUsed = pPx;
+    for (const px of tries) { pmPxUsed = px;
       try { p2 = await pmFok({ slug: L.pm.slug, side: L.pm.side, price: px, qty: kFilled }); rec.steps.push(`Polymarket ${L.pm.side} ${p2.filled}/${kFilled} @${px} ${p2.state || ''}`); }
       catch (e) { rec.steps.push(`Polymarket error: ${e.message}`); p2 = { filled: 0 }; }
       if (p2.filled >= kFilled) { rec.pm.px = px; break; }
       if (p2.uncertain) { rec.steps.push('Polymarket answer unclear: no retry, reading the account'); break; }
     }
-    let pDelta = null; await sleep(1500); try { pDelta = (await pmHeld(L.pm.slug, L.pm.side)) - pBefore; } catch (e) { rec.steps.push('Polymarket account read failed: ' + e.message.slice(0, 80)); }
-    if (pDelta == null || pDelta > kFilled || pDelta !== (p2?.filled || 0)) {
+    // Polymarket's own order state (FILLED/CANCELED/...) is the evidence; the positions read ~1.5s later can LAG behind a fill.
+    // If the two disagree, re-read with backoff for ~10s. If they still disagree: HALT. Never unwind Kalshi on a disagreement (that is how a naked Polymarket leg got marked "unwound").
+    const orderSure = !!p2 && !p2.uncertain; // order reached a terminal state we read ourselves
+    let pDelta = null, pErr = null;
+    const readPm = async () => { try { pDelta = (await pmHeld(L.pm.slug, L.pm.side)) - pBefore; pErr = null; } catch (e) { pDelta = null; pErr = e; } };
+    await sleep(1500); await readPm();
+    if (pErr) rec.steps.push('Polymarket account read failed: ' + String(pErr.message).slice(0, 80));
+    if (orderSure && (pDelta == null || pDelta !== (p2.filled || 0)) && !(pDelta > kFilled)) {
+      rec.steps.push(`Polymarket account shows ${pDelta ?? '?'} new contracts but the order says ${p2.filled || 0} (${p2.state || 'state ?'}): re-reading for ~${LAG_DELAYS.reduce((a, b) => a + b, 0) / 1000}s`);
+      let waited = 0;
+      for (const d of LAG_DELAYS) { await sleep(d); waited += d; await readPm(); if (pDelta != null && (pDelta === (p2.filled || 0) || pDelta > kFilled)) break; }
+      if (pDelta != null && pDelta === (p2.filled || 0)) rec.steps.push(`Polymarket account caught up after ${(1.5 + waited / 1000).toFixed(1)}s: ${pDelta} contracts, matches the order`);
+      else if (!(pDelta > kFilled)) {
+        rec.status = 'UNVERIFIED'; rec.contracts = kFilled; rec.pm.orderId = p2.id || null;
+        rec.steps.push(`Still disagree after ~${(1.5 + waited / 1000).toFixed(1)}s (account ${pDelta ?? 'unreadable'}, order ${p2.filled || 0}): HALTED, Kalshi leg NOT unwound`); save();
+        halt(`Polymarket account and order disagree on ${rec.label} (account ${pDelta ?? 'unreadable'}, order ${p2.filled || 0} of ${kFilled}). Kalshi leg left alone. Check both accounts.`, rec); if (notify) await notify({ halt: true, rec }).catch(() => {}); return rec;
+      }
+    }
+    if (pDelta == null || pDelta > kFilled || (orderSure && pDelta !== (p2.filled || 0))) {
       rec.steps.push(`Polymarket account shows ${pDelta ?? '?'} new contracts (order said ${p2?.filled || 0})`);
-      if (pDelta == null || pDelta > kFilled) { rec.status = 'UNVERIFIED'; save(); halt(`Polymarket leg on ${rec.label} doesn't match the order (${pDelta ?? 'unreadable'} vs ${kFilled} needed). Check both accounts.`, rec); if (notify) await notify({ halt: true, rec }).catch(() => {}); return rec; }
+      rec.status = 'UNVERIFIED'; rec.contracts = kFilled; rec.pm.orderId = p2?.id || null; save(); halt(`Polymarket leg on ${rec.label} doesn't match the order (${pDelta ?? 'unreadable'} vs ${kFilled} needed). Check both accounts.`, rec); if (notify) await notify({ halt: true, rec }).catch(() => {}); return rec;
+    }
+    if (pDelta !== (p2?.filled || 0)) { // only reachable when the order outcome itself was unclear: the account is the only evidence
+      rec.steps.push(`Polymarket account shows ${pDelta} new contracts (order said ${p2?.filled || 0})`);
       p2 = { ...(p2 || {}), filled: pDelta };
       if (pDelta === kFilled && rec.pm.px == null) rec.pm.px = pPx;
     }
@@ -201,6 +223,10 @@ async function liveTrade(get, o, X, EXEC, notify) {
       rec.loss = +(-((kPx - sellAvg) * sold + 0.07 * kPx * (1 - kPx) * kFilled + 0.07 * sellAvg * (1 - sellAvg) * sold)).toFixed(2); // round trip cost (negative)
     } catch (e) { rec.steps.push(`Unwind error: ${e.message}`); }
     rec.status = sold >= toSell ? 'unwound' : 'UNHEDGED';
+    { // leftover (partly hedged / partly unwound) positions are still real: remember exactly what is held so settlement can book the true P&L
+      const kHeld = +(kFilled - sold).toFixed(6), lossK = rec.loss != null ? rec.loss : -(kFee(kPx) * kFilled), pPxH = rec.pm.px ?? pmPxUsed;
+      if (kHeld > 1e-9 || hedged > 1e-9) rec.left = { kHeld, pHeld: hedged, base: +(lossK - kPx * kHeld - pPxH * hedged - pFee(pPxH) * hedged).toFixed(4) };
+    }
     try { const kLeft = ((await kalshiHeld(L.kalshi.ticker))[L.kalshi.side] || 0) - kBefore; if (kLeft !== hedged) { rec.status = 'UNHEDGED'; rec.steps.push(`Account check: Kalshi still holds ${kLeft}, Polymarket hedges ${hedged}`); } }
     catch (e) { rec.status = 'UNHEDGED'; rec.steps.push('Kalshi account read failed after unwind'); }
     save();
@@ -236,27 +262,76 @@ async function kalshiShardTransfer(dollars, from, to) {
   return kReq('POST', '/portfolio/intra_exchange_instance_transfer', { source: 'event_contract', destination: 'event_contract', amount, client_transfer_id: crypto.randomUUID(), source_exchange_shard: +from, destination_exchange_shard: +to });
 }
 async function kalshiBalanceDetail() { const r = await kReq('GET', '/portfolio/balance'); let alloc = null; try { alloc = await kReq('GET', '/portfolio/target_balance_allocation'); } catch (e) { alloc = { error: e.message }; } return { total: r.balance_dollars ?? r.balance, breakdown: r.balance_breakdown || null, alloc }; }
-// Marks a lock settled once its Kalshi market has a result (frees 'max open'). Public data, no key.
-// A lock is booked only when the money checks out: if the Kalshi leg lost, Polymarket's own resolution for that market must show a win.
-// A pair where both legs lost becomes BROKEN (full cost booked as a loss, live halted). One-legged trades get their real result booked.
+// Marks a trade settled once its Kalshi market has a result (frees 'max open'). Public data, no key.
+// A pair is booked as a WIN only when BOTH legs check out against the actual result: the Kalshi leg's winner and Polymarket's own resolution must be OPPOSITE
+// (exactly one leg paid $1 per contract). Anything else (both lost, both won, a void/zero payout, no Polymarket result yet) is never counted as a win.
+// Leftovers (a partly hedged trade, or an early exit whose second leg did not sell) are booked at their true realized P&L, win or lose.
+const pmSum = (rows, slug, since) => { let any = false, sum = 0;
+  for (const t of rows || []) { if (t.kind !== 'resolution' || t.slug !== slug) continue; const ms = Date.parse(t.time); if (since && Number.isFinite(ms) && ms < since) continue; sum += +t.pnl || 0; any = true; } // only resolutions after the trade (not older ones on the same market)
+  return any ? sum : null; };
+// pure: verdict for a locked pair. res = Kalshi 'yes'|'no'; pm = Polymarket resolution P&L for the slug (null = not seen yet)
+function judgeLock(r, res, pm) {
+  const kWon = res === r.kalshi.side;
+  if (pm == null) return { v: 'wait' };
+  if (pm === 0) return { v: 'unverified', why: 'Polymarket leg resolved at $0 P&L (void or unreadable): not counted as a win' };
+  const pmWon = pm > 0;
+  if (kWon && !pmWon) return { v: 'win', kWon, pmWon };                 // Kalshi paid, Polymarket leg lost: the lock paid
+  if (!kWon && pmWon) return { v: 'win', kWon, pmWon };                 // Polymarket paid, Kalshi leg lost: the lock paid
+  if (!kWon && !pmWon) return { v: 'broken', kWon, pmWon, why: `both legs lost (Kalshi ${res}, Polymarket resolution ${pm.toFixed(2)})` };
+  return { v: 'unverified', kWon, pmWon, why: `both legs paid (Kalshi ${res}, Polymarket resolution +${pm.toFixed(2)}): not the pair we booked, not counted as a win` };
+}
+// pure: realized P&L of a leftover = cash already booked (left.base) + $1 per contract still held on a leg that won
+function bookLeftover(left, res, kSide, pm) {
+  const kWon = res === kSide, needPm = left.pHeld > 1e-9;
+  if (needPm && (pm == null || pm === 0)) return { v: pm === 0 ? 'unverified' : 'wait' };
+  const pmWon = needPm && pm > 0;
+  return { v: 'book', kWon, pmWon, realized: +(left.base + left.kHeld * (kWon ? 1 : 0) + left.pHeld * (pmWon ? 1 : 0)).toFixed(2) };
+}
+// Older records (before r.left existed) carry the facts only in their step text. Rebuild it when every number parses; otherwise null (left alone, never guessed).
+function deriveLeft(r) {
+  if (r.left) return r.left;
+  if (r.status !== 'UNHEDGED' && r.status !== 'unwound') return null;
+  const st = r.steps || [], num = x => (x == null ? null : +x), kPx = +r.kalshi?.px, cost = (+r.yCost || 0) + (+r.nCost || 0) + (+r.fees || 0);
+  if (st.some(x => /EARLY EXIT/.test(x))) {
+    const m = st.map(x => /^Kalshi sell (yes|no) ([\d.]+)\/([\d.]+) @([\d.]+)/.exec(x)).filter(Boolean).pop(); if (!m || !(+m[2] > 0)) return null;
+    const n = +m[2], px = +m[4]; return { kHeld: 0, pHeld: +r.contracts || n, base: +(n * px - n * 0.07 * px * (1 - px) - cost).toFixed(4) };
+  }
+  const k = st.map(x => /^Kalshi (yes|no) ([\d.]+)\/([\d.]+) @([\d.]+)/.exec(x)).filter(Boolean).pop(); if (!k || !(kPx > 0)) return null;
+  const kFilled = +k[2], u = st.map(x => /^Unwound Kalshi ([\d.]+)\/([\d.]+)/.exec(x)).filter(Boolean).pop();
+  const sold = u ? +u[1] : (st.some(x => /^Unwind error/.test(x)) ? 0 : null); if (sold == null) return null;
+  const acct = st.map(x => /^Polymarket account shows ([\d.]+) new contracts/.exec(x)).filter(Boolean).pop();
+  const pm = st.map(x => /^Polymarket (?:long|short) ([\d.]+)\/([\d.]+) @([\d.]+)/.exec(x)).filter(Boolean).pop();
+  const hedged = acct ? +acct[1] : pm ? +pm[1] : 0, pPx = pm ? +pm[3] : (+r.pm?.px || null);
+  const kHeld = kFilled - sold; if (!(kHeld > 1e-9 || hedged > 1e-9)) return null; if (hedged > 1e-9 && !(pPx > 0)) return null;
+  const lossK = r.loss != null ? -Math.abs(+r.loss) : -(0.07 * kPx * (1 - kPx) * kFilled);
+  return { kHeld, pHeld: hedged, base: +(lossK - kPx * kHeld - (pPx || 0) * hedged - 0.07 * (pPx || 0) * (1 - (pPx || 0)) * hedged).toFixed(4) };
+}
 async function settleLocks() {
-  const A = readLive(); let changed = 0, pmRes = null, alerts = [];
-  const pmResolution = async slug => { if (!pmRes) { pmRes = {}; try { const snap = await ACC.snapshot(false); for (const t of snap.trades || []) if (t.kind === 'resolution' && t.slug) pmRes[t.slug] = (pmRes[t.slug] || 0) + (+t.pnl || 0); } catch {} } return pmRes[slug]; };
+  const A = readLive(); let changed = 0, resRows = null, alerts = [];
+  const pmResolution = async (slug, since) => { if (!resRows) { resRows = []; try { const snap = await ACC.snapshot(false); resRows = snap.trades || []; } catch {} } return pmSum(resRows, slug, since); };
+  const WAIT72 = r => { if (!r.kalshiResultAt) { r.kalshiResultAt = Date.now(); changed++; } if (Date.now() - r.kalshiResultAt > 72 * 3600e3 && r.status !== 'UNVERIFIED') { r.status = 'UNVERIFIED'; r.steps = [...(r.steps || []), 'Kalshi has a result but no usable Polymarket payout seen after 72h']; alerts.push(r); changed++; } };
   for (const r of A) {
-    const oneLeg = r.status === 'UNHEDGED' && !(r.loss) && r.realized == null && !(r.steps || []).some(x => /EARLY EXIT/.test(x)) && !(r.steps || []).some(x => /hedged on Polymarket/.test(x));
-    if (!r.kalshi?.ticker || r.settled || !(r.status === 'locked' || oneLeg)) continue;
+    if (!r.kalshi?.ticker || r.settled) continue;
+    const left = r.status === 'locked' ? null : deriveLeft(r);
+    if (!(r.status === 'locked' || left) || r.realized != null) continue;
     try { const j = await fetch(K + '/markets/' + r.kalshi.ticker, { signal: AbortSignal.timeout(10000) }).then(x => x.json()); const m = j.market || {};
       if (!m.result && !/settled|finalized|determined/.test(String(m.status))) { await sleep(400); continue; }
-      const res = String(m.result || ''), kWon = res === r.kalshi.side, kIsYes = r.yesOn === 'Kalshi', kCost = kIsYes ? r.yCost : r.nCost;
+      const res = String(m.result || '');
       if (res !== 'yes' && res !== 'no') { r.status = 'UNVERIFIED'; r.steps = [...(r.steps || []), `Kalshi settled "${res || m.status}" (not yes/no): check by hand`]; alerts.push(r); changed++; continue; }
-      if (oneLeg) { const kFee = 0.07 * r.kalshi.px * (1 - r.kalshi.px) * r.contracts;
-        if (kWon) r.realized = +(r.contracts - kCost - kFee).toFixed(2); else r.loss = +(kCost + kFee).toFixed(2);
-        r.settled = true; r.settledAt = Date.now(); r.result = res; r.steps = [...(r.steps || []), `Settled: Kalshi leg ${kWon ? 'won' : 'lost'} (${kWon ? '+$' + r.realized : '−$' + r.loss})`]; changed++; continue; }
-      if (!kWon) { const pm = await pmResolution(r.pm.slug);
-        if (pm == null) { if (!r.kalshiResultAt) { r.kalshiResultAt = Date.now(); changed++; } if (Date.now() - r.kalshiResultAt > 72 * 3600e3 && r.status !== 'UNVERIFIED') { r.status = 'UNVERIFIED'; r.steps = [...(r.steps || []), 'Kalshi leg lost and no Polymarket payout seen after 72h']; alerts.push(r); changed++; } continue; }
-        if (pm <= 0) { r.status = 'BROKEN'; r.lockedProfit = r.profit; r.profit = null; r.loss = +(r.yCost + r.nCost + r.fees).toFixed(2); r.settled = true; r.settledAt = Date.now(); r.result = res;
-          r.steps = [...(r.steps || []), `BROKEN: both legs lost (Kalshi ${res}, Polymarket resolution ${pm.toFixed(2)})`]; alerts.push(r); changed++; continue; } }
-      r.settled = true; r.settledAt = Date.now(); r.result = res; changed++;
+      const pm = (left ? left.pHeld > 1e-9 : true) ? await pmResolution(r.pm.slug, r.t) : null;
+      if (left) {
+        const b = bookLeftover(left, res, r.kalshi.side, pm);
+        if (b.v === 'wait') { WAIT72(r); continue; }
+        if (b.v === 'unverified') { r.status = 'UNVERIFIED'; r.steps = [...(r.steps || []), 'Leftover Polymarket leg resolved at $0 P&L (void?): check by hand']; alerts.push(r); changed++; continue; }
+        r.realized = b.realized; r.settled = true; r.settledAt = Date.now(); r.result = res;
+        r.steps = [...(r.steps || []), `Settled leftover: Kalshi ${b.kWon ? 'won' : 'lost'}${left.pHeld > 1e-9 ? `, Polymarket ${b.pmWon ? 'won' : 'lost'}` : ''}: realized ${b.realized >= 0 ? '+$' + b.realized : '−$' + Math.abs(b.realized)}`]; changed++; continue;
+      }
+      const j2 = judgeLock(r, res, pm);
+      if (j2.v === 'wait') { WAIT72(r); continue; }
+      if (j2.v === 'broken') { r.status = 'BROKEN'; r.lockedProfit = r.profit; r.profit = null; r.loss = +(r.yCost + r.nCost + r.fees).toFixed(2); r.settled = true; r.settledAt = Date.now(); r.result = res;
+        r.steps = [...(r.steps || []), `BROKEN: ${j2.why}`]; alerts.push(r); changed++; continue; }
+      if (j2.v === 'unverified') { r.status = 'UNVERIFIED'; r.steps = [...(r.steps || []), `UNVERIFIED: ${j2.why}`]; alerts.push(r); changed++; continue; }
+      r.settled = true; r.settledAt = Date.now(); r.result = res; r.verifiedPaid = { kalshiWon: j2.kWon, pmWon: j2.pmWon, pmPnl: +pm.toFixed(2) }; changed++;
     } catch {} await sleep(400); }
   if (changed) writeLive(A);
   if (alerts.length) halt(`${alerts.length} trade(s) didn't settle like a lock (${alerts.map(x => x.label).join(', ')}). Check the Artie tab.`, alerts[0]);
@@ -264,9 +339,11 @@ async function settleLocks() {
 }
 function todayNumbers(day = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Chicago' })) {
   const A = readLive().filter(r => new Date(r.t).toLocaleDateString('en-CA', { timeZone: 'America/Chicago' }) === day);
-  const locked = A.filter(r => r.status === 'locked'), lost = A.reduce((a, r) => a + (r.loss || 0), 0);
+  const locked = A.filter(r => r.status === 'locked');
+  // failed trades: a booked realized P&L (leftover settled) wins over the early round-trip loss; losses are always negative here (older rows stored some as positive)
+  const fail = A.filter(r => r.status !== 'locked').map(r => r.realized != null ? +r.realized : -Math.abs(+r.loss || 0)), lost = fail.reduce((a, v) => a + Math.min(0, v), 0), won = fail.reduce((a, v) => a + Math.max(0, v), 0);
   return { locks: locked.length, lockedProfit: +locked.reduce((a, r) => a + r.profit, 0).toFixed(2), missed: A.filter(r => r.status === 'missed').length,
-    unwound: A.filter(r => r.status === 'unwound').length, errors: A.filter(r => /error/.test(r.status)).length, loss: +lost.toFixed(2), net: +(locked.reduce((a, r) => a + r.profit, 0) + lost).toFixed(2) };
+    unwound: A.filter(r => r.status === 'unwound').length, errors: A.filter(r => /error/.test(r.status)).length, loss: +lost.toFixed(2), net: +(locked.reduce((a, r) => a + r.profit, 0) + lost + won).toFixed(2) };
 }
 
 // ---------- early exit: sell BOTH legs of a lock when that pays at least as much as waiting for settlement ----------
@@ -317,7 +394,8 @@ async function earlyExit(key, { get = pubGet, by = 'bot' } = {}) {
   // Polymarket leg: try the quoted price, then step down while the whole exit still beats what we paid
   let pmFill = 0, px = q.pPx; const floor = Math.max(0.01, q.pPx - 0.03);
   while (px >= floor - 1e-9) { const f = await pmSellFok({ slug: r.pm.slug, side: r.pm.side, price: px, qty: q.n }); steps.push(`Polymarket sell ${r.pm.side} ${f.filled}/${q.n} @${px.toFixed(2)} ${f.state || ''}`); if (f.filled >= q.n - 1e-9) { pmFill = f.filled; break; } px = +(px - 0.01).toFixed(2); }
-  if (pmFill < q.n - 1e-9) { r.status = 'UNHEDGED'; r.steps = [...(r.steps || []), ...steps, 'EARLY EXIT: Polymarket leg still held, Kalshi leg sold']; writeLive(A);
+  if (pmFill < q.n - 1e-9) { r.status = 'UNHEDGED'; r.steps = [...(r.steps || []), ...steps, 'EARLY EXIT: Polymarket leg still held, Kalshi leg sold'];
+    r.left = { kHeld: 0, pHeld: q.n, base: +(q.n * q.kPx - q.n * 0.07 * q.kPx * (1 - q.kPx) - ((+r.yCost || 0) + (+r.nCost || 0) + (+r.fees || 0))).toFixed(4) }; writeLive(A);
     halt(`Early exit sold the Kalshi leg of ${r.label} but the Polymarket leg did not sell. You hold it alone. Sell or hold it on Polymarket.`); throw new Error('Polymarket leg did not sell. Bot halted; see the Arb tab.'); }
   const pmNet = q.n * px - q.n * (r.kind === 'future' ? 0.11 : 0.07) * px * (1 - px), kNet = q.n * q.kPx - q.n * 0.07 * q.kPx * (1 - q.kPx), gain = kNet + pmNet - q.cost;
   r.settled = true; r.settledAt = Date.now(); r.exited = { t: Date.now(), by, kPx: q.kPx, pPx: px, proceeds: +(kNet + pmNet).toFixed(2), gain: +gain.toFixed(2), heldProfit: r.profit };
@@ -340,4 +418,4 @@ async function earlyExitScan(X, get, notifyStyle) {
   return out;
 }
 
-module.exports = { verifyLock, kalshiHeld, exitQuote, earlyExit, earlyExitScan, kReq, kalshiOrder, marketShard, settleLocks, todayNumbers, halt, kalshiShardTransfer, kalshiShardCash, kalshiBalanceDetail, liveTrade, liveSummary, clearHalt, halted, kalshiBalance, kalshiKey, kalshiTestOrder };
+module.exports = { judgeLock, bookLeftover, deriveLeft, LAG_DELAYS, verifyLock, kalshiHeld, exitQuote, earlyExit, earlyExitScan, kReq, kalshiOrder, marketShard, settleLocks, todayNumbers, halt, kalshiShardTransfer, kalshiShardCash, kalshiBalanceDetail, liveTrade, liveSummary, clearHalt, halted, kalshiBalance, kalshiKey, kalshiTestOrder };

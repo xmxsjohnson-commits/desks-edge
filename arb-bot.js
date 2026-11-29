@@ -9,25 +9,23 @@ fs.mkdirSync(DATA, { recursive: true });
 const STATE = path.join(DATA, 'arb-state.json'), LOG = path.join(DATA, 'arb-log.json');
 const K = 'https://api.elections.kalshi.com/trade-api/v2', G = 'https://gateway.polymarket.us';
 const cfg = () => { try { return JSON.parse(fs.readFileSync(path.join(DIR, 'config.json'), 'utf8')); } catch { return {}; } };
-const arbCfg = () => ({ enabled: true, minLockCents: 2, gapCents: 5, cycleSec: 90, daysAhead: 1, propsWithinHours: 30, futures: true, futuresMin: 15, minAnnualPct: 25, ...(cfg().arb || {}) });
+const arbCfg = () => ({ enabled: true, minLockCents: 2, gapCents: 5, cycleSec: 90, daysAhead: 1, propsWithinHours: 30, futures: true, futuresMin: 15, minAnnualPct: 25,
+  fast: true, fastSec: 4, fastPairs: 50, fastMaxQuoteMs: 1500, fastPaperOnly: true, kalshiRps: 5, pmRps: 10, fastCooldownSec: 25, fastFallbackMax: 5, ...(cfg().arb || {}) }); // fast lane: see arb-fast.js
 const FUT = require('./arb-futures');
 const EXEC = require('./arb-exec');
 const LIVE = require('./arb-live');
+const FAST = require('./arb-fast');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 if (process.send) process.on('disconnect', () => process.exit(0)); // die with the board
 
-// ---------- polite fetch (Kalshi ~8/s, Polymarket ~12/s) ----------
-const last = { k: 0, p: 0 };
-async function get(which, p, tries = 3) {
-  const gap = which === 'k' ? 320 : 200, wait = last[which] + gap - Date.now();
-  if (wait > 0) await sleep(wait);
-  last[which] = Date.now();
-  const r = await fetch((which === 'k' ? K : G) + p, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(15000) });
-  if (r.status === 404) return null;
-  if (r.status === 429 && tries > 1) { await sleep(2500); return get(which, p, tries - 1); }
-  if (!r.ok) throw new Error(`${which === 'k' ? 'Kalshi' : 'Polymarket'} ${r.status} ${p.split('?')[0]}`);
-  return r.json();
-}
+// ---------- polite fetch: one token-bucket limiter per exchange, shared by the slow scan and the fast lane ----------
+// Defaults 5 req/s Kalshi (a reviewer saw 38 Kalshi 429s at 10/s, 5 at 6/s) and 10 req/s Polymarket (config arb.kalshiRps / arb.pmRps), hard-capped at 19/s in arb-fast.js. A 429 pauses that exchange 2.5s, 3 tries.
+const LIM = { k: FAST.makeLimiter({ rate: 5 }), p: FAST.makeLimiter({ rate: 10 }) };
+// The fast lane has its own limiters and its own 429 backoff (arb.fastKalshiRps default 2, arb.fastPmRps default 5, max 6), tries=1: its 429s can never pause the live lane.
+const LIMF = { k: FAST.makeLimiter({ rate: 2 }), p: FAST.makeLimiter({ rate: 5 }) };
+const applyRates = C => { const R = FAST.laneRates(C); LIM.k.setRate(R.live.k); LIM.p.setRate(R.live.p); LIMF.k.setRate(R.fast.k); LIMF.p.setRate(R.fast.p); };
+const get = FAST.makeGet({ bases: { k: K, p: G }, limiters: LIM });
+const getFast = FAST.makeGet({ bases: { k: K, p: G }, limiters: LIMF, defaultTries: 1 });
 
 // ---------- league map: Kalshi game series -> Polymarket league slug (+ prop series by PM market type) ----------
 const NBA_PROPS = { basketball_player_points: 'KXNBAPTS', basketball_player_rebounds: 'KXNBAREB', basketball_player_assists: 'KXNBAAST', basketball_player_threes: 'KXNBA3PT',
@@ -39,7 +37,9 @@ const SOCCER = new Set(['EPL', 'Champions Lg', 'Europa Lg', 'MLS', 'La Liga', 'B
 const LEAGUES = {
   KXNBAGAME: { lg: 'nba', name: 'NBA', props: NBA_PROPS }, KXNFLGAME: { lg: 'nfl', name: 'NFL', props: NFL_PROPS, note: 'NFL ties are possible: check how each side settles a tie.' },
   KXNHLGAME: { lg: 'nhl', name: 'NHL', note: 'Check both count overtime and shootout.' }, KXMLBGAME: { lg: 'mlb', name: 'MLB' }, KXWNBAGAME: { lg: 'wnba', name: 'WNBA' },
-  KXNCAAFGAME: { lg: 'cfb', name: 'College FB' }, KXNCAAMBGAME: { lg: 'cbb', name: 'College BB' }, KXNCAAWBGAME: { lg: 'wcbb', name: "Women's CBB" },
+  // College: Kalshi series and Polymarket league codes verified on both public APIs 11/28 (e.g. KXNCAAFGAME-26NOV28MASSBGSU = cfb-umass-bowlgr-2026-11-28).
+  // College team codes differ between the exchanges (MASS/umass, BGSU/bowlgr), so skip the slug guesses and go straight to the strict both-teams name search.
+  KXNCAAFGAME: { lg: 'cfb', name: 'College FB', slugGuess: false, college: true }, KXNCAAMBGAME: { lg: 'cbb', name: 'College BB', slugGuess: false, college: true }, KXNCAAWBGAME: { lg: 'wcbb', name: "Women's CBB", slugGuess: false, college: true },
   KXEPLGAME: { lg: 'epl', name: 'EPL' }, KXUCLGAME: { lg: 'ucl', name: 'Champions Lg' }, KXUELGAME: { lg: 'uel', name: 'Europa Lg' }, KXMLSGAME: { lg: 'mls', name: 'MLS' },
   KXLALIGAGAME: { lg: 'lal', name: 'La Liga' }, KXBUNDESLIGAGAME: { lg: 'bun', name: 'Bundesliga' }, KXSERIEAGAME: { lg: 'sea', name: 'Serie A' }, KXLIGUE1GAME: { lg: 'lg1', name: 'Ligue 1' },
 };
@@ -61,7 +61,15 @@ const shiftDate = (d, n) => new Date(Date.parse(d + 'T12:00:00Z') + n * 864e5).t
 
 // Both teams must appear in the other exchange's event title. Princeton vs UNC Wilmington must never pair with Princeton vs St. Thomas.
 const GENERIC = new Set(['the','state','st','univ','university','college','of','and','fc','sc','cf','club','city','united','mn']);
-function teamsMatch(kTitle, pTitle) {
+// College (strict, the default): both teams must match by FULL name, in either order, each Kalshi team to a different Polymarket team.
+// "Michigan at Michigan State" must not match "Michigan vs Ohio State"; "Miami (OH) at Ohio" must not match "Miami vs Ohio State".
+// Kalshi writes "St." for State and Polymarket writes "(W)" after women's teams; both are normalised. Pro leagues pass strict=false (old any-word match).
+const collegeTeam = t => String(t || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/\((w|m)\)/g, ' ').replace(/['’.]/g, '').replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, ' ').trim()
+  .split(' ').filter(Boolean).map((w, i, a) => w === 'st' ? (i === a.length - 1 ? 'state' : 'saint') : w === 'saint' ? 'saint' : w).join(' ');
+const collegeSplit = t => String(t || '').replace(/\s+(winner|wins?)\s*\??\s*$/i, '').split(/\s+(?:vs\.?|at|@|v)\s+/i);
+function teamsMatch(kTitle, pTitle, strict = true) {
+  if (strict) { const k = collegeSplit(kTitle).map(collegeTeam), p = collegeSplit(pTitle).map(collegeTeam);
+    return k.length === 2 && p.length === 2 && k.every(Boolean) && k[0] !== k[1] && ((k[0] === p[0] && k[1] === p[1]) || (k[0] === p[1] && k[1] === p[0])); }
   const teams = String(kTitle || '').replace(/\(.*?\)/g, ' ').split(/\s+(?:vs\.?|at|@|v)\s+/i).map(t => t.toLowerCase().match(/[a-z]{3,}/g) || []);
   if (teams.length !== 2) return false;
   const p = ' ' + String(pTitle || '').toLowerCase().replace(/[^a-z]+/g, ' ') + ' ';
@@ -112,14 +120,14 @@ async function findPmEvent(kev, L, info) {
   splits.sort((x, y) => Math.abs(x - info.codes.length / 2) - Math.abs(y - info.codes.length / 2)); // even split first
   const cands = [];
   for (const i of splits.slice(0, 3)) for (const x of variants(info.codes.slice(0, i))) for (const y of variants(info.codes.slice(i))) cands.push(`${L.lg}-${x}-${y}-${info.date}`);
-  for (const s of [...new Set(cands)].slice(0, 12)) {
+  for (const s of L.slugGuess === false ? [] : [...new Set(cands)].slice(0, 12)) {
     if (await get('p', '/v1/events/slug/' + s).catch(() => null)) { slug = s; break; }
   }
   if (!slug) { // fallback: search by team names, same league, date within a day
     const q = String(kev.title || '').replace(/\(.*?\)|[^A-Za-z ]/g, ' ').replace(/\bvs\b|\bat\b/gi, ' ').replace(/\s+/g, ' ').trim();
     const r = await get('p', `/v1/search?query=${encodeURIComponent(q)}&limit=20`).catch(() => null);
     const days = [info.date, shiftDate(info.date, -1), shiftDate(info.date, 1)];
-    const hit = (r?.events || []).find(e => String(e.slug).startsWith(L.lg + '-') && days.some(d => String(e.slug).endsWith(d)) && !e.closed && teamsMatch(kev.title, e.title));
+    const hit = (r?.events || []).find(e => String(e.slug).startsWith(L.lg + '-') && days.some(d => String(e.slug).endsWith(d)) && !e.closed && teamsMatch(kev.title, e.title, !!L.college));
     slug = hit ? hit.slug : null; if (slug) FALLBACK_SLUGS.add(slug);
   }
   pmSlugCache.set(kev.event_ticker, { slug, t: Date.now() });
@@ -160,7 +168,7 @@ async function scanGame(kev, series, L, info, out) {
   if (!slug) { out.unmatched.push(`${L.name}: ${kev.title}`); return; }
   const [km, pe] = await Promise.all([get('k', `/markets?event_ticker=${kev.event_ticker}&limit=50`), get('p', '/v1/events/slug/' + slug)]);
   const ev = pe?.event || pe; if (!ev) return; notePair(slug, kev.event_ticker);
-  if (FALLBACK_SLUGS.has(slug) && !teamsMatch(kev.title, ev.title || '')) { out.unmatched.push(`${L.name}: ${kev.title} (Polymarket event "${ev.title || slug}" is a different game)`); pmSlugCache.set(kev.event_ticker, { slug: null, t: Date.now() }); return; }
+  if (FALLBACK_SLUGS.has(slug) && !teamsMatch(kev.title, ev.title || '', !!L.college)) { out.unmatched.push(`${L.name}: ${kev.title} (Polymarket event "${ev.title || slug}" is a different game)`); pmSlugCache.set(kev.event_ticker, { slug: null, t: Date.now() }); return; }
   const pms = (ev.markets || []).filter(m => m.active !== false && !m.closed && !m.hidden);
   const game = `${L.name}: ${kev.title}`, start = ev.startTime || pms[0]?.gameStartTime || null;
   out.games.push({ league: L.name, title: kev.title, kalshi: kev.event_ticker, pm: slug, start });
@@ -192,7 +200,7 @@ async function scanGame(kev, series, L, info, out) {
     for (const m of winners) { const tail = m.slug.split('-').pop(); const side = (m.marketSides || []).find(s => s.long);
       let code = tail === 'draw' ? 'TIE' : null;
       if (!code) { code = kTeams.find(c => c.toLowerCase() === tail) || null;
-        if (!code) { const own = nm(`${side?.team?.name || ''} ${side?.team?.alias || ''} ${side?.team?.abbreviation || ''}`); const hits = own.trim() ? kTeams.filter(c => c !== 'TIE' && nameHit(kOut.get(c)?.title.replace(/ wins?$/i, ''), own)) : [];
+        if (!code) { const own = nm(`${side?.team?.name || ''} ${side?.team?.alias || ''} ${side?.team?.abbreviation || ''}`); const hits = own.length ? kTeams.filter(c => c !== 'TIE' && nameHit(kOut.get(c)?.title.replace(/ wins?$/i, ''), own)) : [];
           code = hits.length === 1 ? hits[0] : null; if (!code) out.unmatched.push(`${L.name}: ${kev.title} (${tail}: team unclear, skipped)`); } } // the question names BOTH teams, so it can't decide (Brest market got paired with Paris FC, 11/26)
       if (code && !pOut.has(code)) pOut.set(code, pmQuote(m, false)); }
   }
@@ -241,7 +249,7 @@ function annualize(o, closes) { // a lock that settles in a year is worth far le
   const days = Math.max(1, (t - Date.now()) / 864e5); o.days = Math.round(days);
   o.annualPct = o.best.cost > 0 ? Math.round((o.best.profit / (o.best.cost + o.best.fees)) * (365 / days) * 100) : null; return o;
 }
-async function alertLocks(opps, gate) {
+async function alertLocks(opps, gate, opts) {
   const C = arbCfg();
   for (const o of opps) {
     if (o.best.profit < C.minLockCents / 100 || (gate && !gate(o))) continue;
@@ -249,7 +257,7 @@ async function alertLocks(opps, gate) {
     if (prev && Date.now() - prev.t < 60 * 60e3 && o.best.profit < prev.p + 0.01) continue;
     alerted.set(k, { t: Date.now(), p: o.best.profit }); logArb(o); await notify(o);
   }
-  await autoTrade(opps, gate);
+  await autoTrade(opps, gate, opts);
 }
 // Bot buys only clean locks: no rule warnings (NFL ties / NHL OT), futures only when sure or confirmed by Amos
 const slugHits = new Map();
@@ -257,20 +265,25 @@ const SKIPS = []; // why the bot passed on a lock (shown on the Arb tab)
 function skipped(o, why) { const k = o.label + '|' + why, prev = SKIPS.find(x => x.k === k); if (prev && Date.now() - prev.t < 10 * 60e3) return;
   SKIPS.unshift({ k, t: Date.now(), label: o.label, game: o.game, why, cents: +(o.best.profit * 100).toFixed(1) }); if (SKIPS.length > 60) SKIPS.length = 60; }
 const slugBusy = s => Date.now() - (slugHits.get(s) || 0) < 30 * 60e3;
-async function autoTrade(opps, gate) {
+async function autoTrade(opps, gate, opts) {
   const X = { ...arbCfg(), ...execCfg() };
+  const realMode = X.mode; X.mode = FAST.fastMode(X.mode, opts, arbCfg()); // fast-lane locks are paper-only while arb.fastPaperOnly is on (default)
   if (X.mode !== 'paper' && X.mode !== 'live') return;
+  // A fast lock forced to paper does NOTHING but log: no paperTrade, no slugHits, so it can never block a slow live trade on that market.
+  // The live safety gates below still run as in live mode, so 'would fire' means live would have fired it.
+  const forced = realMode === 'live' && X.mode === 'paper', gm = forced ? 'live' : X.mode;
   if (cfg().paused) { for (const o of opps) skipped(o, 'everything is paused (master pause)'); return; }
   for (const o of opps) {
     if (slugBusy(o.pm.slug)) { skipped(o, 'already traded this market in the last 30 min'); continue; }
     if (o.best.profit < X.minLockCents / 100) { skipped(o, `under ${X.minLockCents}¢ per contract after fees`); continue; }
     if (o.note && o.kind !== 'future') { skipped(o, 'rule risk: ' + o.note); continue; }
     if (o.conf === 'check') { skipped(o, 'futures match not confirmed (tap ✓ Same question)'); continue; }
-    if (X.mode === 'live' && o.kind === 'winner' && SOCCER.has(o.league)) { skipped(o, 'soccer games: paper only until the draw-matching fix is verified'); continue; }
+    if (gm === 'live' && o.kind === 'winner' && SOCCER.has(o.league)) { skipped(o, 'soccer games: paper only until the draw-matching fix is verified'); continue; }
     if (gate && !gate(o)) { skipped(o, 'settles too far out for the %/yr bar'); continue; }
     // Futures go LIVE only on pairs Amos confirmed on the board, and only when both exchanges price them within 10¢ (paper still tests 'sure' ones)
-    if (X.mode === 'live' && o.kind === 'future' && (o.conf !== 'confirmed' || o.gap == null || Math.abs(o.gap) > 0.10)) { skipped(o, 'futures: live only for pairs you confirmed'); continue; }
-    if (X.mode === 'live') { const why = o.kind === 'future' ? (o.boundUnknown ? 'futures: edge wording unclear on one side' : breaker()) : liveSafety(o); if (why) { skipped(o, why); continue; } }
+    if (gm === 'live' && o.kind === 'future' && (o.conf !== 'confirmed' || o.gap == null || Math.abs(o.gap) > 0.10)) { skipped(o, 'futures: live only for pairs you confirmed'); continue; }
+    if (gm === 'live') { const why = o.kind === 'future' ? (o.boundUnknown ? 'futures: edge wording unclear on one side' : breaker()) : liveSafety(o); if (why) { skipped(o, why); continue; } }
+    if (forced) { noteWouldFire(o); continue; }
     try {
       if (X.mode === 'live') {
         const r = await LIVE.liveTrade(get, o, X, EXEC, notifyLive);
@@ -281,6 +294,9 @@ async function autoTrade(opps, gate) {
     } catch (e) { console.warn('[arb exec]', e.message); }
   }
 }
+const WOULD_FIRE = []; // fast locks that live mode would have fired but fastPaperOnly held back (shown in the fast status block)
+function noteWouldFire(o) { WOULD_FIRE.unshift({ t: Date.now(), label: o.label, game: o.game, cents: +(o.best.profit * 100).toFixed(1), lockToFireMs: o.lockToFireMs ?? null }); if (WOULD_FIRE.length > 20) WOULD_FIRE.length = 20;
+  console.log(`[arb fast] would fire (paper-only, nothing placed): ${o.label} +${(o.best.profit * 100).toFixed(1)}¢`); }
 let lastFailAlert = 0;
 async function notifyLive({ rec, halt, failed }) {
   if (!rec) return; const S = require('./notify-style'), $ = x => '$' + (+x || 0).toFixed(2);
@@ -345,6 +361,8 @@ async function cycle() {
     opps: opps.slice(0, 50), gaps: gaps.slice(0, 50), nearMisses: out.rows.filter(r => r.best.profit <= 0).sort((a, b) => b.best.profit - a.best.profit).slice(0, 10),
     unmatched: out.unmatched.slice(0, 40), errors: out.errors.slice(0, 20), error: out.errors[0] || null });
   for (const o of opps) annualize(o, [o.start]);
+  FAST_PAIRS = out.rows.filter(r => r.kind !== 'future'); // the fast lane re-quotes the closest of these every few seconds
+  try { FAST.saveSlugCache(SLUG_FILE, SLUG_MAPS); } catch (e) { console.warn('[arb slugs]', e.message); }
   await alertLocks(opps);
   console.log(`[arb] ${out.games.length} games, ${out.rows.length} compared, ${opps.length} locks, ${gaps.length} gaps, ${out.unmatched.length} unmatched (${Math.round((Date.now() - t0) / 1000)}s)`);
 }
@@ -369,15 +387,43 @@ async function exitLoop() { // open live locks: can both legs be sold now for at
     try { const X = { ...arbCfg(), ...execCfg() }; if (X.mode === 'live') { const L = require('./arb-live'); S.exits = { t: Date.now(), mode: X.earlyExit || 'alert', list: await L.earlyExitScan(X, get, require('./notify-style')) }; save('exits', S.exits); } } catch (e) { console.warn('[arb exit scan]', e.message); }
     await sleep(5 * 60e3); }
 }
+// ---------- fast lane: re-quote the ~50 pairs closest to locking every few seconds; fire a lock at once ----------
+const SLUG_FILE = path.join(DATA, 'arb-slugs.json'), SLUG_MAPS = { slugCache: pmSlugCache, slugEvents: PM_SLUG_EVENTS, fallback: FALLBACK_SLUGS };
+let FAST_PAIRS = []; const COOL = new Map(); // market -> last fast fire time (fast-lane cooldown, arb.fastCooldownSec)
+function mergeFast(rows, r) { // fresh quotes into the Artie tab lists (opps / near misses), so they refresh on the fast cycle
+  const fresh = new Map(rows.map(x => [x.key, x])), base = [...(S.games.opps || []), ...(S.games.nearMisses || [])].filter(x => !fresh.has(x.key));
+  const all = [...base, ...rows];
+  return { ...S.games, opps: all.filter(x => x.best.profit > 0).sort((a, b) => b.best.profit - a.best.profit).slice(0, 50),
+    nearMisses: all.filter(x => x.best.profit <= 0).sort((a, b) => b.best.profit - a.best.profit).slice(0, 10),
+    fast: { t: r.t, ms: r.ms, pairs: r.list, quoted: r.quoted, locks: r.locks, fired: r.fired.slice(0, 10), rejected: r.rejected.slice(0, 10), cooling: r.cooling || 0, wouldFire: WOULD_FIRE.slice(0, 10), kReqs: r.stats?.kReqs, pReqs: r.stats?.pReqs, paperOnly: arbCfg().fastPaperOnly !== false } };
+}
+async function fastCycle() {
+  const C = arbCfg();
+  const r = await FAST.fastCycle({ cfg: C, get: getFast, kQuote, pmQuote, compare, pairs: () => FAST_PAIRS, fallbackMax: C.fastFallbackMax, paused: w => LIMF[w].pausedMs(), breaker, halted: () => LIVE.halted(), cooldown: COOL,
+    fire: async (locks, opts) => { for (const o of locks) annualize(o, [o.start]); await alertLocks(locks, null, opts); } });
+  if (r.list) save('games', mergeFast(r.rows, r));
+  if (r.fired.length || r.rejected.length) console.log(`[arb fast] ${r.list} pairs in ${r.ms}ms: ${r.fired.length} fired${r.fired.length ? ' (lock->fire ' + r.fired.map(f => f.lockToFireMs + 'ms').join(', ') + ')' : ''}, ${r.rejected.length} rejected`);
+  return r;
+}
+async function fastLoop() {
+  await sleep(5e3);
+  for (;;) {
+    const C = arbCfg(), t = Date.now(); applyRates(C);
+    if (C.enabled !== false && C.fast !== false && FAST_PAIRS.length) { try { await fastCycle(); } catch (e) { console.warn('[arb fast]', e.message); } }
+    await sleep(Math.max(250, Math.min(30, Math.max(3, +C.fastSec || 4)) * 1000 - (Date.now() - t)));
+  }
+}
 async function main() {
   console.log('[arb] Kalshi ↔ Polymarket arb bot started (alerts only)');
-  futuresLoop(); exitLoop(); bracketLoop();
+  try { const n = FAST.loadSlugCache(SLUG_FILE, SLUG_MAPS); if (n) console.log(`[arb] slug cache: ${n} games loaded from disk`); } catch (e) { console.warn('[arb slugs]', e.message); }
+  futuresLoop(); exitLoop(); bracketLoop(); fastLoop();
   for (;;) {
-    const C = arbCfg();
+    const C = arbCfg(); applyRates(C);
     if (C.enabled === false) { await sleep(60e3); continue; }
     try { await cycle(); } catch (e) { console.warn('[arb]', e.message); }
     await sleep(Math.max(30, +C.cycleSec || 90) * 1000);
   }
 }
 if (require.main === module) main();
-module.exports = { teamsMatch, liveSafety, breaker, cycle, futuresCycle, parseSuffix, compare, pmQuote, kQuote, lk };
+module.exports = { scanGame, teamsMatch, liveSafety, breaker, cycle, futuresCycle, parseSuffix, compare, pmQuote, kQuote, lk, autoTrade, alertLocks, fastCycle, LEAGUES, LIM, LIMF, _get: get, _getFast: getFast, _applyRates: applyRates,
+  _setPairs: rows => { FAST_PAIRS = rows; }, _state: () => S };
