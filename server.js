@@ -1174,6 +1174,6 @@ async function syncGaryOrders() {
   } catch (e) { console.warn('[gary-sync]', e.message); GARY_SYNC = { ok: false, t: Date.now(), error: String(e.cause?.code || e.cause?.message || e.message), url }; }
 }
 setInterval(syncGaryOrders, 5 * 60 * 1000); setTimeout(syncGaryOrders, 5000);
-setInterval(() => COLLEGE.tick({ cfg: B.config(), file: COLLEGE_FILE, stateFile: path.join(__dirname, 'data', 'arb-state.json'), fetchMarket: t => KAL.kget('/markets/' + encodeURIComponent(t)) }).catch(e => console.warn('[college]', e.message)), 2 * 60e3); // no-op while collegePicks.enabled is off
+setInterval(() => { const c = B.config(); if (!c.collegePicks || c.collegePicks.enabled !== true) return; COLLEGE.tick({ cfg: c, file: COLLEGE_FILE, hasKey: !!c.oddsApiKey, ...COLLEGE.makeDeps(c.oddsApiKey) }).catch(e => console.warn('[college]', e.message)); }, 5 * 60e3); // shadow list: no-op while collegePicks.enabled is off; odds calls capped (collegePicks.maxOddsCallsPerDay, default 60)
 setInterval(() => KBET.settle().catch(e => console.warn('[kalshi settle]', e.message)), 10 * 60e3); setTimeout(() => KBET.settle().catch(() => {}), 30e3); // grade your Kalshi bets for the charts
 module.exports = { parseBox, buildSeries, attachProps, normMarket, elapsed };
