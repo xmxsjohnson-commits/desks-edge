@@ -3,7 +3,7 @@
 // against the truth: Polymarket US market resolution first, else the ESPN box score of a game ESPN marks FINAL.
 // Never grades from a game that is not final. Never writes into data/. Network: public GETs only (ESPN, Polymarket gateway).
 // Usage: node picks-reconcile.js --box-nfl F --box-nba F --mac-nfl F --mac-nba F [--from YYYY-MM-DD] [--to YYYY-MM-DD]
-//          --out DIR [--cache DIR] [--offline]
+//          --out DIR [--cache DIR] [--offline] [--corrections box|mac] [--fee 0.07]   (dry run: corrections-<book>.json, nothing applied)
 // Outputs in DIR: truth.json, mismatches.json, unverified.json, backfill-nfl.json, report.json, report.txt
 const fs = require('fs');
 const path = require('path');
@@ -19,10 +19,13 @@ const espnId = (gid) => String(gid || '').replace(/^nba-/, '');
 const keyOf = (p, sport) => `${sportOf(p, sport)}|${p.gid}|${p.slug}|${p.side}`;
 const pickDay = p => chiDay(p.date != null ? p.date : p.t);
 
-// One fee formula for both sports (picks.js and nba.js agree per $1 staked): fee = 0.07 * (1 - entry).
+// One fee formula for both sports (picks.js and nba.js agree per $1 staked): fee = FEE * (1 - entry). FEE = 0.07 (measured on real fills);
+// --fee overrides it for a book whose code still uses another rate, so corrected rows match that book's own profit math.
+let FEE = 0.07;
+const setFee = f => { const x = +f; if (!(x >= 0 && x < 0.5)) throw new Error('bad --fee'); FEE = x; };
 function profitFor(entry, won) {
   const e = +entry; if (!Number.isFinite(e) || e <= 0 || e >= 1) return 0;
-  const fee = 0.07 * (1 - e);
+  const fee = FEE * (1 - e);
   return +((won ? (1 - e) / e : -1) - fee).toFixed(6);
 }
 
@@ -192,6 +195,20 @@ function applyTruth(p, tr) {
   return out;
 }
 
+// Dry-run corrections for one book (never writes the book): rows whose stored grade disagrees with the truth, rows the truth can now grade,
+// and unflagged box-score grades that the truth confirms (stamp finalGame: true so the no-date-rule UI counts them). Truth only (PM or ESPN final).
+function correctionsFor(book, truthByKey) {
+  const fix = [], fill = [], stamp = [], unverifiedGraded = [];
+  for (const [k, p] of book) {
+    const tr = truthByKey.get(k), g = graded(p.result) || p.result === 'void';
+    if (!tr || tr.result == null) { if (graded(p.result) && p.gradeSource === 'boxscore' && p.finalGame !== true) unverifiedGraded.push({ key: k, was: p.result }); continue; }
+    if (!g) { fill.push({ key: k, was: p.result || null, row: applyTruth(p, tr) }); continue; }
+    if (p.result !== tr.result) { fix.push({ key: k, was: p.result, wasFinal: p.final == null ? null : p.final, row: applyTruth(p, tr) }); continue; }
+    if (p.gradeSource === 'boxscore' && p.finalGame !== true) { const { sport, ...q } = p; stamp.push({ key: k, row: { ...q, finalGame: true, final: tr.final == null ? p.final : tr.final, reconciled: true } }); }
+  }
+  return { fix, fill, stamp, unverifiedGraded };
+}
+
 // ---------- I/O (CLI only) ----------
 async function getJson(url, cacheFile, offline) {
   if (cacheFile && fs.existsSync(cacheFile)) return JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
@@ -241,6 +258,7 @@ const readArr = f => { if (!f) return []; const j = JSON.parse(fs.readFileSync(f
 async function main() {
   const o = parseArgs(process.argv.slice(2));
   if (!o.out) { console.error('need --out DIR'); process.exit(2); }
+  if (o.fee != null) setFee(o.fee);
   fs.mkdirSync(o.out, { recursive: true }); if (o.cache) fs.mkdirSync(o.cache, { recursive: true });
   const box = new Map([...indexBook(readArr(o['box-nfl']), 'nfl', o.from, o.to), ...indexBook(readArr(o['box-nba']), 'nba', o.from, o.to)]);
   const mac = new Map([...indexBook(readArr(o['mac-nfl']), 'nfl', o.from, o.to), ...indexBook(readArr(o['mac-nba']), 'nba', o.from, o.to)]);
@@ -252,9 +270,11 @@ async function main() {
   w('truth.json', res.rows); w('mismatches.json', res.rows.filter(r => r.booksDisagree)); w('unverified.json', res.rows.filter(r => r.truth == null));
   w('backfill-nfl.json', bf.add); w('regrade-nfl.json', bf.regrade);
   w('report.json', { summary: res.summary, truth: res.truthRecord, box: res.boxRecord, mac: res.macRecord, errors, inputs: { boxNfl: o['box-nfl'], boxNba: o['box-nba'], macNfl: o['mac-nfl'], macNba: o['mac-nba'], from: o.from, to: o.to } });
+  if (o.corrections) { const which = o.corrections === 'mac' ? books.mac : books.box; const c = correctionsFor(which, truth);
+    w(`corrections-${o.corrections === 'mac' ? 'mac' : 'box'}.json`, c); console.log(`corrections (${o.corrections}): fix ${c.fix.length}, fill ${c.fill.length}, stamp finalGame ${c.stamp.length}, graded-but-unverified ${c.unverifiedGraded.length}`); }
   w('report.txt', reportText(res) + (errors.length ? `\n\nerrors (${errors.length}):\n` + errors.join('\n') : ''));
   console.log(reportText(res)); if (errors.length) console.log('errors', errors.length);
 }
 
-module.exports = { profitFor, parsePmResolution, eventSlugFromPick, summaryIsFinal, parseNflBox, parseNbaBox, findPlayer, truthFor, indexBook, compareOne, record, reconcile, backfillNfl, applyTruth, keyOf, pickDay, SCORE_BUCKETS };
+module.exports = { setFee, profitFor, parsePmResolution, eventSlugFromPick, summaryIsFinal, parseNflBox, parseNbaBox, findPlayer, truthFor, indexBook, compareOne, record, reconcile, backfillNfl, applyTruth, correctionsFor, keyOf, pickDay, SCORE_BUCKETS };
 if (require.main === module) main().catch(e => { console.error(e.message); process.exit(1); });

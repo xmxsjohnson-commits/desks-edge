@@ -6,13 +6,13 @@
   // ---- 4) provisional grades ----
   // A win/loss is provisional when it came from the box score without proof the game was final (finalGame !== true).
   // Polymarket-resolved grades are never provisional. Old grades from before the final-game fix carry no finalGame flag, so they show as provisional.
-  // Date rule: a box-score grade is final if finalGame is true OR its game date (p.date, else p.t) is before today in America/Chicago. Only today's (or undated) box-score grades without finalGame stay provisional.
-  const chiDayOf = t => { const d = new Date(t); return Number.isNaN(d.getTime()) ? null : d.toLocaleDateString('en-CA', { timeZone: 'America/Chicago' }); };
+  // No date rule: a box-score grade WITHOUT finalGame === true stays provisional on every day. The old "before today counts as final" rule let
+  // mid-game box-score grades (graded before the final-game fix) into ROI the next day. Rows verified against finals get finalGame: true stamped
+  // by picks-reconcile.js, which brings them back. (now is kept in the signature for callers.)
   UI.isProvisional = (p, now = Date.now()) => {
     if (!p || (p.result !== 'win' && p.result !== 'loss')) return false;
     if (p.provisional === true) return true;
-    if (p.gradeSource !== 'boxscore' || p.finalGame === true) return false;
-    const gd = chiDayOf(p.date != null ? p.date : p.t); return gd == null || gd >= chiDayOf(now);
+    return p.gradeSource === 'boxscore' && p.finalGame !== true;
   };
   UI.resultLabel = (p, now) => !p ? '' : !p.result ? 'open' : UI.isProvisional(p, now) ? p.result + ' (provisional)' : p.result;
 

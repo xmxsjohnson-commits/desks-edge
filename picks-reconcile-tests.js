@@ -25,6 +25,9 @@ t('profitFor matches picks.js (NFL) and nba.js (NBA) setWinLoss formulas', () =>
   }
   assert.strictEqual(R.profitFor(null, true), 0); assert.strictEqual(R.profitFor(1, true), 0);
 });
+t('setFee: --fee changes the rate, rejects nonsense, and 0.07 is the default', () => {
+  const d = R.profitFor(0.5, false); R.setFee(0.095); assert.ok(Math.abs(R.profitFor(0.5, false) - (-1 - 0.095 * 0.5)) < 1e-9); R.setFee(0.07); assert.strictEqual(R.profitFor(0.5, false), d);
+  assert.throws(() => R.setFee('x')); assert.throws(() => R.setFee(0.9)); });
 t('parsePmResolution: yes, no, void, resolving, open, non-binary', () => {
   assert.deepStrictEqual(R.parsePmResolution(pmMarket('s', 1, 0)).winner, 'yes');
   assert.deepStrictEqual(R.parsePmResolution(pmMarket('s', 0, 1)).winner, 'no');
@@ -113,6 +116,17 @@ t('backfillNfl: adds only missing NFL picks, graded from truth, and regrades ung
   assert.deepStrictEqual([pd.result, pd.profit, pd.gradeSource], [null, null, undefined], 'live game stays ungraded');
   assert.deepStrictEqual(bf.regrade.map(p => [p.slug, p.result, p.pmWinner]), [[b.slug, 'win', 'no']]);
   assert.deepStrictEqual(R.backfillNfl(books, truth, { gids: ['900003'] }).add.map(p => p.slug), [d.slug], 'gid filter');
+});
+t('correctionsFor (dry run): fixes wrong grades, fills ungraded, stamps confirmed unflagged box-score grades, lists unverified; book untouched', () => {
+  const { books, truth, a, b, d } = world(); const before = JSON.stringify([...books.box.values()]);
+  const ok = pick({ gid: '900009', slug: 'astatc-nfl-aaa-bbb-2099-01-01-rec-tstplz-gte2', stat: 'rec', line: 2, result: 'win', profit: 0.9, gradeSource: 'boxscore' });
+  books.box.set(R.keyOf(ok, 'nfl'), { ...ok, sport: 'nfl' }); truth.set(R.keyOf(ok, 'nfl'), { result: 'win', source: 'espn-final', final: 4 });
+  const c = R.correctionsFor(books.box, truth);
+  assert.deepStrictEqual(c.fix.map(x => [x.key, x.was, x.row.result]).sort(), [[R.keyOf(a, 'nfl'), 'loss', 'win'], [R.keyOf(b, 'nfl'), 'loss', 'win'], ['nba|nba-800001|astatc-nba-ccc-aaa-2099-01-01-pts-tstgrd-gte20|yes', 'loss', 'win']].sort());
+  assert.ok(c.fix.every(x => x.row.finalGame === true && x.row.reconciled === true));
+  assert.deepStrictEqual(c.stamp.map(x => [x.row.finalGame, x.row.final, x.row.result]), [[true, 4, 'win']]);
+  assert.deepStrictEqual(c.unverifiedGraded.map(x => x.key), [R.keyOf(d, 'nfl')]); assert.strictEqual(c.fill.length, 0);
+  books.box.delete(R.keyOf(ok, 'nfl')); assert.strictEqual(JSON.stringify([...books.box.values()]), before);
 });
 t('applyTruth: espn-final grades are stamped finalGame and boxscore; void -> 0 units', () => {
   const p = pick({ sport: 'nfl', result: 'loss', profit: -1, gradeSource: 'boxscore', gradedAt: 1 });
