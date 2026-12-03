@@ -92,5 +92,22 @@ T('wiring: server has a read-only GET /api/roi-summary built on roiBuckets; Resu
   const route = srv.slice(srv.indexOf("u.pathname === '/api/roi-summary'"), srv.indexOf("u.pathname === '/api/roi-summary'") + 700);
   assert.ok(route.includes("require('./ui-logic').roiBuckets") && !/writeFile|POST|savePicks/.test(route));
   assert.ok(idx.includes("api('/api/roi-summary')") && !idx.includes('roiPicks') && !/loadRoiPicks[^\n]*limit=all/.test(idx)); });
+const GS = { ok: false, url: 'http://example.invalid/api/gary-orders', error: 'x' }, T0 = Date.UTC(2026, 11, 3, 12, 0, 0);
+T('fallback label: viewer with no source (Mac local log) shows the exact label and the data age', () => {
+  const z = UI.fallbackInfo({ picks: [{ t: T0 - 3 * 3600e3 - 5 * 60e3 }, { t: T0 - 9 * 3600e3 }] }, GS, T0);
+  assert.strictEqual(z.kind, 'fallback'); assert.ok(z.text.startsWith('Fallback: Mac local log, incomplete, not the official book')); assert.ok(z.text.includes('3 h 5 min')); });
+T('fallback label: age falls back to the pick date, and says unknown with no picks', () => {
+  assert.ok(UI.fallbackInfo({ picks: [{ date: new Date(T0 - 2 * 60e3).toISOString() }] }, GS, T0).text.includes('2 min'));
+  assert.ok(UI.fallbackInfo({ picks: [] }, GS, T0).text.includes('data age unknown')); assert.ok(UI.fallbackInfo({}, GS, T0).text.includes('data age unknown')); });
+T('fallback label: none when the official book (source prod) loaded fresh', () => assert.strictEqual(UI.fallbackInfo({ source: 'prod', picks: [{ t: T0 }] }, GS, T0), null));
+T('fallback label: stale copy of prod gets a different, honest Stale label with age', () => {
+  const z = UI.fallbackInfo({ source: 'prod', stale: true, picks: [{ t: T0 - 90 * 60e3 }] }, GS, T0); assert.strictEqual(z.kind, 'stale'); assert.ok(/^Stale: /.test(z.text) && z.text.includes('1 h 30 min')); assert.ok(!z.text.includes('Fallback')); });
+T('fallback label: never on the logger (Gary box has no gary-sync url) or when gary-sync is unknown', () => {
+  for (const g of [null, undefined, {}, { ok: null, note: 'no sync attempted' }, { url: '' }, 'x']) { assert.strictEqual(UI.fallbackInfo({ picks: [] }, g, T0), null); assert.strictEqual(UI.roiLocalInfo({ picks: [] }, g, T0), null); } });
+T('fallback label: ROI box on a viewer is always labelled (roi-summary reads the Mac log)', () => assert.ok(UI.roiLocalInfo({ source: 'prod', picks: [{ t: T0 }] }, GS, T0).text.startsWith(UI.fallbackText)));
+T('ageText edge cases', () => { assert.strictEqual(UI.ageText(10e3), 'under a minute'); assert.strictEqual(UI.ageText(59 * 60e3), '59 min'); assert.strictEqual(UI.ageText(60 * 60e3), '1 h'); assert.strictEqual(UI.ageText(50 * 3600e3), '2 d 2 h'); assert.strictEqual(UI.ageText(-1), null); assert.strictEqual(UI.ageText(NaN), null); });
+T('wiring: Results tab fetches /api/gary-sync read-only and renders the banner above the account and in the ROI box; no server change', () => {
+  const fs = require('fs'), idx = fs.readFileSync(__dirname + '/index.html', 'utf8');
+  assert.ok(idx.includes("api('/api/gary-sync')") && idx.includes('fbBanner(UI.fallbackInfo(S.res, S.gsync)) + acct') && idx.includes('fbBanner(UI.roiLocalInfo(S.res, S.gsync))')); });
 //__MORE__
 console.log(`\n${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);

@@ -85,5 +85,25 @@
     return { byScore, bySport, total: agg(xs), provisional };
   };
 
+  // ---- 5) Results tab: label the Mac's fallback to its own local pick log ----
+  // The Mac (viewerMode) normally shows the official book proxied from Gary's box (/api/picks has source:'prod').
+  // When that proxy is down the server falls back to the Mac's own incomplete log (no source field). Only the viewer has
+  // /api/gary-sync with a url, so the logger (Gary's box) is never labelled. /api/roi-summary is always the Mac's local log on a viewer.
+  UI.fallbackText = 'Fallback: Mac local log, incomplete, not the official book';
+  UI.newestPickT = picks => { let m = null; for (const p of picks || []) { const t = Number.isFinite(+p.t) && p.t != null ? +p.t : Date.parse(p.date); if (Number.isFinite(t) && (m == null || t > m)) m = t; } return m; };
+  UI.ageText = ms => { if (!Number.isFinite(ms) || ms < 0) return null; const m = Math.floor(ms / 60e3); if (m < 1) return 'under a minute'; if (m < 60) return m + ' min'; const h = Math.floor(m / 60); if (h < 48) return h + ' h' + (m % 60 ? ' ' + (m % 60) + ' min' : ''); return Math.floor(h / 24) + ' d ' + (h % 24) + ' h'; };
+  UI.isViewer = gsync => !!(gsync && typeof gsync === 'object' && typeof gsync.url === 'string' && gsync.url);
+  UI.fallbackInfo = (res, gsync, now = Date.now()) => {
+    if (!res || !UI.isViewer(gsync)) return null;
+    const newest = UI.newestPickT(res.picks), age = newest == null ? null : UI.ageText(now - newest), tail = age ? ' · newest pick in this data is ' + age + ' old' : ' · data age unknown';
+    if (res.source === 'prod') return res.stale ? { kind: 'stale', text: 'Stale: last copy of the official book, refresh from Gary failed' + tail } : null;
+    return { kind: 'fallback', text: UI.fallbackText + tail };
+  };
+  // ROI box on a viewer is built from /api/roi-summary, which reads the Mac's own log whatever the picks proxy is doing.
+  UI.roiLocalInfo = (res, gsync, now = Date.now()) => {
+    if (!UI.isViewer(gsync)) return null; const newest = UI.newestPickT(res && res.picks), age = newest == null ? null : UI.ageText(now - newest);
+    return { kind: 'fallback', text: UI.fallbackText + (age ? ' · newest pick in this data is ' + age + ' old' : ' · data age unknown') };
+  };
+
   if (typeof module !== 'undefined' && module.exports) module.exports = UI; else root.UI = UI;
 })(typeof window !== 'undefined' ? window : globalThis);
